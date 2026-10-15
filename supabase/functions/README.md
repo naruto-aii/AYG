@@ -307,3 +307,36 @@ deno run -A supabase/functions/cook-coach/check_recipes.ts
 - `APPLE_ROOT_CA_BASE64`（または `APPLE_ROOT_CA`）
 
 App Store Server Notifications の URL は、これまでどおり `app-store-notifications` です。無料トライアルは Apple が Apple ID ごとに1回だけ付けます。サーバは2回目を作りません。`SUBSCRIBED`（その1回の無料トライアルを含む）と `DID_RENEW`、`DID_FAIL_TO_RENEW` の `GRACE_PERIOD` は、検証済みの取引の期限が未来なら `calonavi_plus_entitlements.status = active` です。解約（`DID_CHANGE_RENEWAL_STATUS` の `AUTO_RENEW_DISABLED`）は、払った期間が終わるまで `active` のままです。期間が終わると `expires_at > now` を満たさないので有料ではなくなり、同じ取引の `EXPIRED` はその行を `expired` にします。`REFUND` と `REVOKE` は、保存行がその取引かどうかに関係なく `calonavi_plus_revoked_transactions` に transactionId を記録し、その行が同じ ID ならすぐ `inactive` にします。記録した ID は、アプリの `verify-store-transaction` でも通知でも、取り消し日が無い再送では有料に戻しません。別の transactionId の加入は、古い取引の返金では消しません。記録を外して有料に戻せるのは `REFUND_REVERSED` だけです。返金・取り消し・失効・`isUpgraded` は、保存行の `source_transaction_id` が届いた `transactionId` と一致するときだけ、その行を落とします。IDが違えば、期限の長短に関係なく落としません。`source_transaction_id` が null の古い行だけは、同じ期限か猶予日の一致で無効にします。アプリが猶予中の同じ取引を取り消しなしで送り直しても、猶予の期限は短くしません。利用者は、`store_original_transactions` に元の購入があればその行、無ければ取引の `appAccountToken`（購入時の Supabase の user id）です。同じ `notification_uuid` は 1 回だけ処理します。アプリの購入同期は、これまでどおり `verify-store-transaction` に署名付き取引を渡します。
+
+## 利用者チェックポイントの Slack 通知
+
+`userlog-notify` は、インストール、ログイン、初回登録完了、無料トライアル開始、有料開始、解約、期限切れ、返金を Slack の Incoming Webhook へ送る。この変更では関数を配備せず、マイグレーションも本番へ適用しない。
+
+既存の表の列、関数、RLS、既存トリガーの中身は変えない。送った記録は新しい表 `public.userlog_notifications_sent` にだけ書く。トリガーは失敗を飲み、元の INSERT は成功する。`app-store-notifications` は変更しない。
+
+秘密の名前（値は git に書かない）:
+
+- `SLACK_USERLOG_WEBHOOK_URL` — Incoming Webhook。Edge Function の秘密。
+- `SLACK_USERLOG_MENTION` — 投稿の先頭でメンションする Slack メンバー ID。Edge Function の秘密。
+- `USERLOG_NOTIFY_SECRET` — 32 文字以上。Edge Function の秘密。Vault の `userlog_notify_secret` と同じ値。
+- Vault の `project_url` — 関数の起点。取り込み用と同じ名前。この節には値を書かない。
+
+公開するときの順番:
+
+1. Edge Function の秘密 3 つを入れる。`userlog-notify` を配備する。この時点ではデータベースはまだ呼ばない。
+2. `20261015032420_userlog_notifications.sql` を適用する。pg_net が未導入なら、このファイルが有効にする。pg_cron は有効にしない。過去分は送らない。
+3. Vault に `project_url` と `userlog_notify_secret` を入れる。秘密が無い間、トリガーは warning を出して元の書き込みは成功する。
+4. バックフィルは、上の 3 つが終わったあと、SQL エディタで次を 1 回実行する。
+
+```sql
+select userlog.enqueue_backfill();
+```
+
+対象は 2026-10-14 20:17 UTC 以降。表示は通常の通知で、テストの印は付けない。同じイベントは `userlog_notifications_sent` で 1 回にまとまる。失敗した行は status が `failed` のままなので、もう一度同じ SQL を実行すると送り直す。`sent` の行は送らない。
+
+戻すときは `supabase/rollback/20261015032420_userlog_notifications_down.sql` を手で流す。pg_net と既存の表は残る。関数を出していれば削除する。
+
+```sh
+deno test --allow-env --config supabase/functions/deno.json supabase/functions/userlog_notify_test.ts
+bash supabase/tests/run_userlog_notifications_test.sh
+```

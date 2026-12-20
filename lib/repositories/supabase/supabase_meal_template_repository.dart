@@ -1,9 +1,11 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../models/meal_template.dart';
+import '../../utils/record_timestamp.dart';
 import '../postgrest_pages.dart';
 import 'food_master_row_mapper.dart';
 import 'supabase_error_mapper.dart';
+import 'utc_timestamp_upsert.dart';
 
 class SupabaseMealTemplateRepository {
   SupabaseMealTemplateRepository({SupabaseClient? client})
@@ -73,12 +75,29 @@ class SupabaseMealTemplateRepository {
     required List<MealTemplateItem> items,
   }) async {
     try {
-      await _client
-          .from('meal_templates')
-          .upsert(
-            FoodMasterRowMapper.mealTemplateToRow(template, userId: userId),
-            onConflict: 'user_id,template_id',
-          );
+      final templateRow = FoodMasterRowMapper.mealTemplateToRow(
+        template,
+        userId: userId,
+      );
+      await upsertWithTimestampFlagFallback(
+        sendUtc: () => _client
+            .from('meal_templates')
+            .upsert(templateRow, onConflict: 'user_id,template_id'),
+        sendLegacy: () => _client
+            .from('meal_templates')
+            .upsert(
+              withoutUtcTimestampFlag(
+                templateRow,
+                timestampKeys: const [
+                  'last_validated_at',
+                  'last_used_at',
+                  'updated_at',
+                  'deleted_at',
+                ],
+              ),
+              onConflict: 'user_id,template_id',
+            ),
+      );
 
       if (items.isEmpty) {
         await _client
@@ -89,20 +108,28 @@ class SupabaseMealTemplateRepository {
         return;
       }
 
-      await _client
-          .from('meal_template_items')
-          .upsert(
-            items
-                .map(
-                  (item) => FoodMasterRowMapper.mealTemplateItemToRow(
-                    item,
-                    userId: userId,
-                    templateId: template.templateId,
-                  ),
-                )
-                .toList(),
-            onConflict: 'user_id,item_id',
-          );
+      final itemRows = [
+        for (final item in items)
+          FoodMasterRowMapper.mealTemplateItemToRow(
+            item,
+            userId: userId,
+            templateId: template.templateId,
+          ),
+      ];
+      await upsertWithTimestampFlagFallback(
+        sendUtc: () => _client
+            .from('meal_template_items')
+            .upsert(itemRows, onConflict: 'user_id,item_id'),
+        sendLegacy: () => _client
+            .from('meal_template_items')
+            .upsert(
+              legacyTimestampRows(
+                itemRows,
+                timestampKeys: const ['snapshot_saved_at'],
+              ),
+              onConflict: 'user_id,item_id',
+            ),
+      );
 
       final keepIds = items.map((item) => item.itemId).toSet();
       final existingRows = await _client

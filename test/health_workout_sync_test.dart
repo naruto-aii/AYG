@@ -30,8 +30,8 @@ void main() {
     expect(parsed.id, '100_200');
     expect(parsed.activityType, 'RUNNING');
     expect(parsed.caloriesBurned, 180.5);
-    expect(parsed.startTime, start);
-    expect(parsed.endTime, end);
+    expect(parsed.startTime.toUtc(), start);
+    expect(parsed.endTime.toUtc(), end);
   });
 
   test('keeps a missing calorie empty and drops numbers the app did not accept', () {

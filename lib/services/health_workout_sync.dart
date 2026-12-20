@@ -51,8 +51,8 @@ HealthWorkoutRecord healthWorkoutFromRow(Map<String, dynamic> row) {
   return HealthWorkoutRecord(
     id: row['workout_id'] as String,
     activityType: row['activity_type'] as String,
-    startTime: DateTime.parse(row['started_at'] as String),
-    endTime: DateTime.parse(row['ended_at'] as String),
+    startTime: DateTime.parse(row['started_at'] as String).toLocal(),
+    endTime: DateTime.parse(row['ended_at'] as String).toLocal(),
     caloriesBurned: (row['calories_burned'] as num?)?.toDouble(),
   );
 }

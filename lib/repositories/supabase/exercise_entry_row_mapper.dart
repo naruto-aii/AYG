@@ -1,6 +1,7 @@
 import '../../models/exercise_calculation_source.dart';
 import '../../models/exercise_category.dart';
 import '../../models/exercise_entry.dart';
+import '../../utils/record_timestamp.dart';
 
 class ExerciseEntryRowMapper {
   const ExerciseEntryRowMapper._();
@@ -11,7 +12,10 @@ class ExerciseEntryRowMapper {
       name: row['name'] as String,
       durationMin: row['duration_min'] as int,
       burnedKcal: (row['burned_kcal'] as num).toDouble(),
-      loggedAt: DateTime.parse(row['logged_at'] as String),
+      loggedAt: decodeRecordTimestamp(
+        row['logged_at'],
+        timestampsAreUtc: readTimestampsAreUtc(row),
+      ),
       category: ExerciseCategoryX.tryParse(row['category_key'] as String?),
       activityId: row['activity_id'] as String?,
       intensity: row['intensity'] as String?,
@@ -43,7 +47,8 @@ class ExerciseEntryRowMapper {
       'name': entry.name,
       'duration_min': entry.durationMin,
       'burned_kcal': entry.burnedKcal,
-      'logged_at': entry.loggedAt.toIso8601String(),
+      'logged_at': encodeTimestamptz(entry.loggedAt),
+      timestampsAreUtcColumn: true,
       'category_key': entry.category?.id,
       'activity_id': entry.activityId,
       'intensity': entry.intensity,

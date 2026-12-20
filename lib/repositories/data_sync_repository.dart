@@ -27,6 +27,7 @@ import 'contracts/weight_repository_base.dart';
 import '../models/health_profile_data.dart';
 import '../models/sync_failure.dart';
 import '../services/health_workout_sync.dart';
+import '../utils/record_timestamp.dart';
 import 'food_master_repositories.dart';
 import 'health_repository.dart';
 import 'supabase/exercise_entry_row_mapper.dart';
@@ -503,7 +504,7 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
 
     await _userRepository.saveProfile(
       UserProfile(
-        birthDate: DateTime.parse(row['birth_date'] as String),
+        birthDate: decodeCalendarDate(row['birth_date'] as String),
         gender: _parseGender(row['gender'] as String?),
         heightCm: (row['height_cm'] as num).toDouble(),
         weightKg: (row['weight_kg'] as num).toDouble(),
@@ -540,7 +541,7 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
     final displayName = profile.displayName.trim();
     await _client.from('profiles').upsert({
       'user_id': userId,
-      'birth_date': profile.birthDate.toIso8601String(),
+      'birth_date': encodeCalendarDate(profile.birthDate),
       'gender': profile.gender.name,
       'height_cm': profile.heightCm,
       'weight_kg': profile.weightKg,
@@ -563,7 +564,7 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
       Goal(
         type: _parseGoalType(row['goal_type'] as String?),
         targetWeightKg: (row['target_weight_kg'] as num).toDouble(),
-        targetDate: DateTime.parse(row['target_date'] as String),
+        targetDate: decodeCalendarDate(row['target_date'] as String),
         goalPace: row.containsKey('goal_pace')
             ? GoalPace.fromName(row['goal_pace'] as String?)
             : GoalPace.standard,
@@ -593,7 +594,7 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
       'user_id': userId,
       'goal_type': goal.type.name,
       'target_weight_kg': goal.targetWeightKg,
-      'target_date': goal.targetDate.toIso8601String(),
+      'target_date': encodeCalendarDate(goal.targetDate),
       'goal_pace': goal.type == GoalType.maintain ? null : goal.goalPace.name,
     };
 
@@ -700,7 +701,10 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
         activeEnergyBurnedKcal: (row['active_energy_burned_kcal'] as num?)
             ?.toDouble(),
         weightKg: (row['weight_kg'] as num?)?.toDouble(),
-        weightMeasuredAt: _optionalDate(row, 'weight_measured_at'),
+        weightMeasuredAt: decodeOptionalRecordTimestamp(
+          row['weight_measured_at'],
+          timestampsAreUtc: readTimestampsAreUtc(row),
+        ),
       ),
     );
   }
@@ -711,13 +715,29 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
       return;
     }
 
-    await _client.from('health_snapshots').upsert({
+    final payload = withUtcTimestampFlag({
       'user_id': userId,
       'active_energy_burned_kcal': snapshot.activeEnergyBurnedKcal,
       'weight_kg': snapshot.weightKg,
-      'weight_measured_at': snapshot.weightMeasuredAt?.toIso8601String(),
-      'updated_at': DateTime.now().toIso8601String(),
-    }, onConflict: 'user_id');
+      'weight_measured_at': snapshot.weightMeasuredAt == null
+          ? null
+          : encodeTimestamptz(snapshot.weightMeasuredAt!),
+      'updated_at': encodeTimestamptz(DateTime.now()),
+    });
+    try {
+      await _client.from('health_snapshots').upsert(payload, onConflict: 'user_id');
+    } on PostgrestException catch (error) {
+      if (!isMissingTimestampFlagColumn(error)) {
+        rethrow;
+      }
+      await _client.from('health_snapshots').upsert(
+        withoutUtcTimestampFlag(
+          payload,
+          timestampKeys: const ['weight_measured_at', 'updated_at'],
+        ),
+        onConflict: 'user_id',
+      );
+    }
     await _pendingRecords?.acknowledgeTable('health_snapshots');
   }
 
@@ -775,6 +795,9 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
   }
 
   Future<void> _pushFoodEntries(String userId) async {
+    if (await _allowPull('food_entries')) {
+      await _pullFoodEntries(userId);
+    }
     final entries = await _foodRepository.loadAll();
     await _yieldToUi();
     final pending = await _preferLocal(PendingRecordKind.food);
@@ -813,6 +836,7 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
         table: 'food_entries',
         rows: rows,
         requiredColumns: foodEntryRequiredColumns,
+        timestampKeys: const ['logged_at'],
         upsert: (current) => _client
             .from('food_entries')
             .upsert(current, onConflict: 'user_id,entry_id'),
@@ -1057,6 +1081,9 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
   }
 
   Future<void> _pushExerciseEntries(String userId) async {
+    if (await _allowPull('exercise_entries')) {
+      await _pullExerciseEntries(userId);
+    }
     final entries = await _exerciseRepository.loadAll();
     if (entries.isEmpty) {
       await _sendPendingDeletes(
@@ -1075,6 +1102,7 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
         table: 'exercise_entries',
         rows: rows,
         requiredColumns: exerciseEntryRequiredColumns,
+        timestampKeys: const ['logged_at'],
         upsert: (current) => _client
             .from('exercise_entries')
             .upsert(current, onConflict: 'user_id,entry_id'),
@@ -1091,23 +1119,26 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
         await _pendingRecords?.markTableDirty('exercise_entries');
         rethrow;
       }
-      await _client
-          .from('exercise_entries')
-          .upsert(
-            entries
-                .map(
-                  (entry) => {
-                    'user_id': userId,
-                    'entry_id': entry.id,
-                    'name': entry.name,
-                    'duration_min': entry.durationMin,
-                    'burned_kcal': entry.burnedKcal,
-                    'logged_at': entry.loggedAt.toIso8601String(),
-                  },
-                )
-                .toList(),
-            onConflict: 'user_id,entry_id',
-          );
+      await upsertDroppingUnknownColumns(
+        table: 'exercise_entries',
+        rows: [
+          for (final entry in entries)
+            {
+              'user_id': userId,
+              'entry_id': entry.id,
+              'name': entry.name,
+              'duration_min': entry.durationMin,
+              'burned_kcal': entry.burnedKcal,
+              'logged_at': encodeTimestamptz(entry.loggedAt),
+              timestampsAreUtcColumn: true,
+            },
+        ],
+        requiredColumns: exerciseEntryRequiredColumns,
+        timestampKeys: const ['logged_at'],
+        upsert: (current) => _client
+            .from('exercise_entries')
+            .upsert(current, onConflict: 'user_id,entry_id'),
+      );
     }
     await _pendingRecords?.acknowledgeUpserts(
       PendingRecordKind.exercise,
@@ -1142,6 +1173,9 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
   }
 
   Future<void> _pushAlcoholEntries(String userId) async {
+    if (await _allowPull('alcohol_entries')) {
+      await _pullAlcoholEntries(userId);
+    }
     final entries = await _alcoholRepository.loadAll();
     if (entries.isEmpty) {
       await _sendPendingDeletes(
@@ -1153,19 +1187,29 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
     }
 
     try {
-      await _client
-          .from('alcohol_entries')
-          .upsert(
-            entries
-                .map(
-                  (entry) => FoodMasterRowMapper.alcoholEntryToRow(
-                    entry,
-                    userId: userId,
-                  ),
-                )
-                .toList(),
-            onConflict: 'user_id,entry_id',
-          );
+      await upsertDroppingUnknownColumns(
+        table: 'alcohol_entries',
+        rows: [
+          for (final entry in entries)
+            FoodMasterRowMapper.alcoholEntryToRow(entry, userId: userId),
+        ],
+        requiredColumns: const {
+          'user_id',
+          'entry_id',
+          'beverage_name',
+          'amount',
+          'unit',
+          'alcohol_percentage',
+          'total_calories',
+          'pure_alcohol_grams',
+          'alcohol_calories',
+          'consumed_at',
+        },
+        timestampKeys: const ['consumed_at'],
+        upsert: (current) => _client
+            .from('alcohol_entries')
+            .upsert(current, onConflict: 'user_id,entry_id'),
+      );
     } catch (error) {
       if (isOptionalTableMissingError(error)) {
         return;
@@ -1201,7 +1245,10 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
           (row) => WeightEntry(
             id: row['entry_id'] as String,
             weightKg: (row['weight_kg'] as num).toDouble(),
-            recordedAt: DateTime.parse(row['recorded_at'] as String),
+            recordedAt: decodeRecordTimestamp(
+              row['recorded_at'],
+              timestampsAreUtc: readTimestampsAreUtc(row),
+            ),
             source: _parseWeightSource(row['source'] as String?),
           ),
         )
@@ -1236,6 +1283,9 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
   }
 
   Future<void> _pushWeightEntries(String userId) async {
+    if (await _allowPull('weight_entries')) {
+      await _pullWeightEntries(userId);
+    }
     final entries = await _weightRepository.loadAll();
     if (entries.isEmpty) {
       await _sendPendingDeletes(
@@ -1247,22 +1297,31 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
     }
 
     try {
-      await _client
-          .from('weight_entries')
-          .upsert(
-            entries
-                .map(
-                  (entry) => {
-                    'user_id': userId,
-                    'entry_id': entry.id,
-                    'weight_kg': entry.weightKg,
-                    'recorded_at': entry.recordedAt.toIso8601String(),
-                    'source': entry.source.storageValue,
-                  },
-                )
-                .toList(),
-            onConflict: 'user_id,entry_id',
-          );
+      await upsertDroppingUnknownColumns(
+        table: 'weight_entries',
+        rows: [
+          for (final entry in entries)
+            {
+              'user_id': userId,
+              'entry_id': entry.id,
+              'weight_kg': entry.weightKg,
+              'recorded_at': encodeTimestamptz(entry.recordedAt),
+              'source': entry.source.storageValue,
+              timestampsAreUtcColumn: true,
+            },
+        ],
+        requiredColumns: const {
+          'user_id',
+          'entry_id',
+          'weight_kg',
+          'recorded_at',
+          'source',
+        },
+        timestampKeys: const ['recorded_at'],
+        upsert: (current) => _client
+            .from('weight_entries')
+            .upsert(current, onConflict: 'user_id,entry_id'),
+      );
     } catch (error) {
       await _keepUnsynced(
         PendingRecordKind.weight,
@@ -1514,6 +1573,7 @@ Future<void> upsertDroppingUnknownColumns({
   required List<Map<String, dynamic>> rows,
   required Set<String> requiredColumns,
   required Future<void> Function(List<Map<String, dynamic>> rows) upsert,
+  List<String> timestampKeys = const [],
 }) async {
   var current = rows;
   final dropped = <String>{};
@@ -1534,12 +1594,35 @@ Future<void> upsertDroppingUnknownColumns({
         rethrow;
       }
       debugPrint('[AYG] $table upsert dropped column $column');
+      if (column == timestampsAreUtcColumn && timestampKeys.isNotEmpty) {
+        current = [
+          for (final row in current)
+            withoutUtcTimestampFlag(row, timestampKeys: timestampKeys),
+        ];
+        continue;
+      }
       current = [
         for (final row in current)
           Map<String, dynamic>.from(row)..remove(column),
       ];
     }
   }
+}
+
+Future<void> upsertRecordRows({
+  required String table,
+  required List<Map<String, dynamic>> rows,
+  required Set<String> requiredColumns,
+  required List<String> timestampKeys,
+  required Future<void> Function(List<Map<String, dynamic>> rows) upsert,
+}) {
+  return upsertDroppingUnknownColumns(
+    table: table,
+    rows: rows,
+    requiredColumns: requiredColumns,
+    timestampKeys: timestampKeys,
+    upsert: upsert,
+  );
 }
 
 String? unknownColumnName(Object error) {

@@ -9,8 +9,10 @@ import 'package:ayg/models/user_profile.dart';
 import 'package:ayg/repositories/contracts/food_repository_base.dart';
 import 'package:ayg/repositories/contracts/settings_repository_base.dart';
 import 'package:ayg/repositories/contracts/user_repository_base.dart';
+import 'package:ayg/repositories/supabase/food_master_row_mapper.dart';
 import 'package:ayg/state/app_controller.dart';
 import 'package:ayg/utils/local_date.dart';
+import 'package:ayg/utils/record_timestamp.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'mocks/mock_health_repository.dart';
@@ -74,13 +76,13 @@ void main() {
     expect(controller.foodEntries, hasLength(1));
     expect(controller.foodEntries.single.loggedAt.isUtc, isFalse);
 
-    // 画面の再読み込みと同じく、timestamptz から読み戻した時計で集計し直す。
     foods.remoteClock = true;
     await controller.loadPersistedState();
 
     final reloaded = controller.foodEntries.single;
     expect(reloaded.name, '鶏むね');
-    expect(reloaded.loggedAt.isUtc, isTrue);
+    expect(reloaded.loggedAt.toLocal().hour, 20);
+    expect(reloaded.loggedAt.toLocal().minute, 15);
     expect(reloaded.totalKcal, 360);
     expect(isSameLocalDay(reloaded.loggedAt, now), isTrue);
 
@@ -93,9 +95,7 @@ void main() {
   });
 }
 
-/// ローカル保存はそのまま返し、再読み込み時だけ Supabase の読み戻しを再現する。
-///
-/// オフセット無しの ISO 文字列は timestamptz では UTC の壁時計になる。
+/// ローカル保存はそのまま返し、再読み込み時だけ Supabase 往復を再現する。
 class _RemoteClockFoodRepository implements FoodRepositoryBase {
   final List<FoodEntry> _entries = [];
   bool remoteClock = false;
@@ -104,19 +104,13 @@ class _RemoteClockFoodRepository implements FoodRepositoryBase {
     if (!remoteClock) {
       return entry;
     }
-    final clock = entry.loggedAt;
-    return entry.copyWith(
-      loggedAt: DateTime.utc(
-        clock.year,
-        clock.month,
-        clock.day,
-        clock.hour,
-        clock.minute,
-        clock.second,
-        clock.millisecond,
-        clock.microsecond,
-      ),
-    );
+    final row = FoodMasterRowMapper.foodEntryToRow(entry, userId: 'user-1');
+    final stored = simulateTimestamptzStorage(row['logged_at'] as String);
+    return FoodMasterRowMapper.foodEntryFromRow({
+      ...row,
+      'logged_at': stored.toIso8601String(),
+      timestampsAreUtcColumn: true,
+    });
   }
 
   @override

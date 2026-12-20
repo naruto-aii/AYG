@@ -10,11 +10,13 @@ import '../../models/food_visibility.dart';
 import '../../models/meal_template.dart';
 import '../../models/moderation_status.dart';
 import '../../models/saved_food.dart';
+import '../../utils/record_timestamp.dart';
 
 class FoodMasterRowMapper {
   const FoodMasterRowMapper._();
 
   static SavedFood savedFoodFromRow(Map<String, dynamic> row) {
+    final utc = readTimestampsAreUtc(row);
     return SavedFood(
       foodId: row['food_id'] as String,
       ownerUserId: row['user_id'] as String,
@@ -49,12 +51,24 @@ class FoodMasterRowMapper {
       copiedFromFoodId: row['copied_from_food_id'] as String?,
       copiedFromOwnerUserId: row['copied_from_owner_user_id'] as String?,
       useCount: (row['use_count'] as num?)?.toInt() ?? 0,
-      lastUsedAt: _parseDateTime(row['last_used_at']),
+      lastUsedAt: decodeOptionalRecordTimestamp(
+        row['last_used_at'],
+        timestampsAreUtc: utc,
+      ),
       reportCount: (row['report_count'] as num?)?.toInt() ?? 0,
       version: (row['version'] as num?)?.toInt() ?? 1,
-      createdAt: DateTime.parse(row['created_at'] as String),
-      updatedAt: DateTime.parse(row['updated_at'] as String),
-      deletedAt: _parseDateTime(row['deleted_at']),
+      createdAt: decodeRecordTimestamp(
+        row['created_at'],
+        timestampsAreUtc: utc,
+      ),
+      updatedAt: decodeRecordTimestamp(
+        row['updated_at'],
+        timestampsAreUtc: utc,
+      ),
+      deletedAt: decodeOptionalRecordTimestamp(
+        row['deleted_at'],
+        timestampsAreUtc: utc,
+      ),
     );
   }
 
@@ -86,15 +100,21 @@ class FoodMasterRowMapper {
       'copied_from_food_id': food.copiedFromFoodId,
       'copied_from_owner_user_id': food.copiedFromOwnerUserId,
       'use_count': food.useCount,
-      'last_used_at': food.lastUsedAt?.toIso8601String(),
+      'last_used_at': food.lastUsedAt == null
+          ? null
+          : encodeTimestamptz(food.lastUsedAt!),
       'version': food.version,
-      'created_at': food.createdAt.toIso8601String(),
-      'updated_at': food.updatedAt.toIso8601String(),
-      'deleted_at': food.deletedAt?.toIso8601String(),
+      'created_at': encodeTimestamptz(food.createdAt),
+      'updated_at': encodeTimestamptz(food.updatedAt),
+      'deleted_at': food.deletedAt == null
+          ? null
+          : encodeTimestamptz(food.deletedAt!),
+      timestampsAreUtcColumn: true,
     };
   }
 
   static MealTemplate mealTemplateFromRow(Map<String, dynamic> row) {
+    final utc = readTimestampsAreUtc(row);
     return MealTemplate(
       templateId: row['template_id'] as String,
       ownerUserId: row['user_id'] as String,
@@ -115,12 +135,27 @@ class FoodMasterRowMapper {
             row['dependency_status'] as String?,
           ) ??
           TemplateDependencyStatus.ok,
-      lastValidatedAt: _parseDateTime(row['last_validated_at']),
+      lastValidatedAt: decodeOptionalRecordTimestamp(
+        row['last_validated_at'],
+        timestampsAreUtc: utc,
+      ),
       useCount: (row['use_count'] as num?)?.toInt() ?? 0,
-      lastUsedAt: _parseDateTime(row['last_used_at']),
-      createdAt: DateTime.parse(row['created_at'] as String),
-      updatedAt: DateTime.parse(row['updated_at'] as String),
-      deletedAt: _parseDateTime(row['deleted_at']),
+      lastUsedAt: decodeOptionalRecordTimestamp(
+        row['last_used_at'],
+        timestampsAreUtc: utc,
+      ),
+      createdAt: decodeRecordTimestamp(
+        row['created_at'],
+        timestampsAreUtc: utc,
+      ),
+      updatedAt: decodeRecordTimestamp(
+        row['updated_at'],
+        timestampsAreUtc: utc,
+      ),
+      deletedAt: decodeOptionalRecordTimestamp(
+        row['deleted_at'],
+        timestampsAreUtc: utc,
+      ),
     );
   }
 
@@ -140,11 +175,18 @@ class FoodMasterRowMapper {
       'total_fat_g': template.totalFatG,
       'total_carb_g': template.totalCarbG,
       'dependency_status': template.dependencyStatus.storageValue,
-      'last_validated_at': template.lastValidatedAt?.toIso8601String(),
+      'last_validated_at': template.lastValidatedAt == null
+          ? null
+          : encodeTimestamptz(template.lastValidatedAt!),
       'use_count': template.useCount,
-      'last_used_at': template.lastUsedAt?.toIso8601String(),
-      'updated_at': template.updatedAt.toIso8601String(),
-      'deleted_at': template.deletedAt?.toIso8601String(),
+      'last_used_at': template.lastUsedAt == null
+          ? null
+          : encodeTimestamptz(template.lastUsedAt!),
+      'updated_at': encodeTimestamptz(template.updatedAt),
+      'deleted_at': template.deletedAt == null
+          ? null
+          : encodeTimestamptz(template.deletedAt!),
+      timestampsAreUtcColumn: true,
     };
   }
 
@@ -169,7 +211,10 @@ class FoodMasterRowMapper {
             row['item_dependency_status'] as String?,
           ) ??
           ItemDependencyStatus.available,
-      snapshotSavedAt: DateTime.parse(row['snapshot_saved_at'] as String),
+      snapshotSavedAt: decodeRecordTimestamp(
+        row['snapshot_saved_at'],
+        timestampsAreUtc: readTimestampsAreUtc(row),
+      ),
     );
   }
 
@@ -194,7 +239,8 @@ class FoodMasterRowMapper {
       'consumed_amount': item.consumedAmount,
       'sort_order': item.sortOrder,
       'item_dependency_status': item.itemDependencyStatus.storageValue,
-      'snapshot_saved_at': item.snapshotSavedAt.toIso8601String(),
+      'snapshot_saved_at': encodeTimestamptz(item.snapshotSavedAt),
+      timestampsAreUtcColumn: true,
     };
   }
 
@@ -229,7 +275,10 @@ class FoodMasterRowMapper {
           ?.toInt(),
       memo: _blankToNull(row['memo'] as String?),
       recordOrigin: _blankToNull(row['record_origin'] as String?),
-      loggedAt: DateTime.parse(row['logged_at'] as String),
+      loggedAt: decodeRecordTimestamp(
+        row['logged_at'],
+        timestampsAreUtc: readTimestampsAreUtc(row),
+      ),
     );
   }
 
@@ -260,7 +309,8 @@ class FoodMasterRowMapper {
       'source_saved_food_version': entry.sourceSavedFoodVersion,
       'memo': _blankToNull(entry.memo),
       'record_origin': _blankToNull(entry.recordOrigin),
-      'logged_at': entry.loggedAt.toIso8601String(),
+      'logged_at': encodeTimestamptz(entry.loggedAt),
+      timestampsAreUtcColumn: true,
     };
   }
 
@@ -310,7 +360,10 @@ class FoodMasterRowMapper {
       totalCalories: (row['total_calories'] as num).toDouble(),
       pureAlcoholGrams: (row['pure_alcohol_grams'] as num).toDouble(),
       alcoholCalories: (row['alcohol_calories'] as num).toDouble(),
-      consumedAt: DateTime.parse(row['consumed_at'] as String),
+      consumedAt: decodeRecordTimestamp(
+        row['consumed_at'],
+        timestampsAreUtc: readTimestampsAreUtc(row),
+      ),
     );
   }
 
@@ -328,15 +381,9 @@ class FoodMasterRowMapper {
       'total_calories': entry.totalCalories,
       'pure_alcohol_grams': entry.pureAlcoholGrams,
       'alcohol_calories': entry.alcoholCalories,
-      'consumed_at': entry.consumedAt.toIso8601String(),
+      'consumed_at': encodeTimestamptz(entry.consumedAt),
+      timestampsAreUtcColumn: true,
     };
-  }
-
-  static DateTime? _parseDateTime(Object? raw) {
-    if (raw == null) {
-      return null;
-    }
-    return DateTime.parse(raw as String);
   }
 }
 

@@ -1,6 +1,7 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../models/workout_template.dart';
+import '../../utils/local_date.dart';
 import '../postgrest_pages.dart';
 import 'supabase_error_mapper.dart';
 
@@ -135,12 +136,12 @@ class SupabaseWorkoutTemplateRepository {
       useCount: (row['use_count'] as num?)?.toInt() ?? 0,
       lastUsedAt: row['last_used_at'] == null
           ? null
-          : DateTime.parse(row['last_used_at'] as String),
-      createdAt: DateTime.parse(row['created_at'] as String),
+          : wallClockFromDb(row['last_used_at'] as String),
+      createdAt: wallClockFromDb(row['created_at'] as String),
       updatedAt: DateTime.parse(row['updated_at'] as String),
       deletedAt: row['deleted_at'] == null
           ? null
-          : DateTime.parse(row['deleted_at'] as String),
+          : wallClockFromDb(row['deleted_at'] as String),
     );
   }
 
@@ -173,10 +174,14 @@ class SupabaseWorkoutTemplateRepository {
       'normalized_name': template.normalizedName,
       'status': template.status.storageValue,
       'use_count': template.useCount,
-      'last_used_at': template.lastUsedAt?.toIso8601String(),
-      'created_at': template.createdAt.toIso8601String(),
+      'last_used_at': template.lastUsedAt == null
+          ? null
+          : wallClockToDb(template.lastUsedAt!),
+      'created_at': wallClockToDb(template.createdAt),
       'updated_at': template.updatedAt.toIso8601String(),
-      'deleted_at': template.deletedAt?.toIso8601String(),
+      'deleted_at': template.deletedAt == null
+          ? null
+          : wallClockToDb(template.deletedAt!),
     };
   }
 

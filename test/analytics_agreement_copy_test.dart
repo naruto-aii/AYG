@@ -35,10 +35,26 @@ void main() {
       expect(html, isNot(contains('協力した人についてだけ')), reason: path);
       expect(html, isNot(contains('ログインの前に協力するかどうか')), reason: path);
     }
+    final appPrivacy = File('legal/privacy.html').readAsStringSync();
+    final publicPrivacy = File('docs/legal/privacy.html').readAsStringSync();
     expect(
-      File('legal/privacy.html').readAsStringSync(),
-      File('docs/legal/privacy.html').readAsStringSync(),
+      publicPrivacy
+          .replaceAll(
+            RegExp(
+              r'\n    <link rel="canonical" href="https://ayg\.life/calonavi/legal/[^"]+" />',
+            ),
+            '',
+          )
+          .replaceAll(
+            RegExp(
+              r'\n    <meta http-equiv="refresh" content="0; url=https://ayg\.life/calonavi/legal/[^"]+" />',
+            ),
+            '',
+          ),
+      appPrivacy,
     );
+    expect(publicPrivacy, contains('https://ayg.life/calonavi/legal/privacy'));
+    expect(appPrivacy, isNot(contains('http-equiv="refresh"')));
   });
 
   test('the opt-out lives quietly under 規約とポリシー', () {
@@ -54,7 +70,9 @@ void main() {
   });
 
   test('no advertising tracking is declared', () {
-    final manifest = File('ios/Runner/PrivacyInfo.xcprivacy').readAsStringSync();
+    final manifest = File(
+      'ios/Runner/PrivacyInfo.xcprivacy',
+    ).readAsStringSync();
     expect(
       RegExp(r'<key>NSPrivacyTracking</key>\s*<false/>').hasMatch(manifest),
       isTrue,

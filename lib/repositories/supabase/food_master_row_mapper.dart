@@ -50,12 +50,12 @@ class FoodMasterRowMapper {
       copiedFromFoodId: row['copied_from_food_id'] as String?,
       copiedFromOwnerUserId: row['copied_from_owner_user_id'] as String?,
       useCount: (row['use_count'] as num?)?.toInt() ?? 0,
-      lastUsedAt: _parseDateTime(row['last_used_at']),
+      lastUsedAt: _parseWallClock(row['last_used_at']),
       reportCount: (row['report_count'] as num?)?.toInt() ?? 0,
       version: (row['version'] as num?)?.toInt() ?? 1,
-      createdAt: DateTime.parse(row['created_at'] as String),
+      createdAt: wallClockFromDb(row['created_at'] as String),
       updatedAt: DateTime.parse(row['updated_at'] as String),
-      deletedAt: _parseDateTime(row['deleted_at']),
+      deletedAt: _parseWallClock(row['deleted_at']),
     );
   }
 
@@ -87,11 +87,15 @@ class FoodMasterRowMapper {
       'copied_from_food_id': food.copiedFromFoodId,
       'copied_from_owner_user_id': food.copiedFromOwnerUserId,
       'use_count': food.useCount,
-      'last_used_at': food.lastUsedAt?.toIso8601String(),
+      'last_used_at': food.lastUsedAt == null
+          ? null
+          : wallClockToDb(food.lastUsedAt!),
       'version': food.version,
-      'created_at': food.createdAt.toIso8601String(),
+      'created_at': wallClockToDb(food.createdAt),
       'updated_at': food.updatedAt.toIso8601String(),
-      'deleted_at': food.deletedAt?.toIso8601String(),
+      'deleted_at': food.deletedAt == null
+          ? null
+          : wallClockToDb(food.deletedAt!),
     };
   }
 
@@ -116,12 +120,12 @@ class FoodMasterRowMapper {
             row['dependency_status'] as String?,
           ) ??
           TemplateDependencyStatus.ok,
-      lastValidatedAt: _parseDateTime(row['last_validated_at']),
+      lastValidatedAt: _parseWallClock(row['last_validated_at']),
       useCount: (row['use_count'] as num?)?.toInt() ?? 0,
-      lastUsedAt: _parseDateTime(row['last_used_at']),
+      lastUsedAt: _parseWallClock(row['last_used_at']),
       createdAt: DateTime.parse(row['created_at'] as String),
       updatedAt: DateTime.parse(row['updated_at'] as String),
-      deletedAt: _parseDateTime(row['deleted_at']),
+      deletedAt: _parseWallClock(row['deleted_at']),
     );
   }
 
@@ -141,11 +145,17 @@ class FoodMasterRowMapper {
       'total_fat_g': template.totalFatG,
       'total_carb_g': template.totalCarbG,
       'dependency_status': template.dependencyStatus.storageValue,
-      'last_validated_at': template.lastValidatedAt?.toIso8601String(),
+      'last_validated_at': template.lastValidatedAt == null
+          ? null
+          : wallClockToDb(template.lastValidatedAt!),
       'use_count': template.useCount,
-      'last_used_at': template.lastUsedAt?.toIso8601String(),
+      'last_used_at': template.lastUsedAt == null
+          ? null
+          : wallClockToDb(template.lastUsedAt!),
       'updated_at': template.updatedAt.toIso8601String(),
-      'deleted_at': template.deletedAt?.toIso8601String(),
+      'deleted_at': template.deletedAt == null
+          ? null
+          : wallClockToDb(template.deletedAt!),
     };
   }
 
@@ -170,7 +180,7 @@ class FoodMasterRowMapper {
             row['item_dependency_status'] as String?,
           ) ??
           ItemDependencyStatus.available,
-      snapshotSavedAt: DateTime.parse(row['snapshot_saved_at'] as String),
+      snapshotSavedAt: wallClockFromDb(row['snapshot_saved_at'] as String),
     );
   }
 
@@ -195,7 +205,7 @@ class FoodMasterRowMapper {
       'consumed_amount': item.consumedAmount,
       'sort_order': item.sortOrder,
       'item_dependency_status': item.itemDependencyStatus.storageValue,
-      'snapshot_saved_at': item.snapshotSavedAt.toIso8601String(),
+      'snapshot_saved_at': wallClockToDb(item.snapshotSavedAt),
     };
   }
 
@@ -333,11 +343,11 @@ class FoodMasterRowMapper {
     };
   }
 
-  static DateTime? _parseDateTime(Object? raw) {
+  static DateTime? _parseWallClock(Object? raw) {
     if (raw == null) {
       return null;
     }
-    return DateTime.parse(raw as String);
+    return wallClockFromDb(raw as String);
   }
 }
 

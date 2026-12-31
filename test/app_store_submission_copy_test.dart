@@ -4,6 +4,37 @@ import 'package:ayg/constants/app_strings.dart';
 import 'package:ayg/content/daily_calorie_target_explanation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+/// 公開ページだけが移転先へ転送する。アプリ内の legal/ には転送を置かない。
+/// 本文は同じで、docs/legal にだけ canonical と meta refresh がある。
+String legalBodyWithoutPublicRedirect(String html) {
+  return html
+      .replaceAll(
+        RegExp(
+          r'\n    <link rel="canonical" href="https://ayg\.life/calonavi/legal/[^"]+" />',
+        ),
+        '',
+      )
+      .replaceAll(
+        RegExp(
+          r'\n    <meta http-equiv="refresh" content="0; url=https://ayg\.life/calonavi/legal/[^"]+" />',
+        ),
+        '',
+      );
+}
+
+void expectPublicLegalMatchesAppCopy(String appPath, String publicPath) {
+  final app = File(appPath).readAsStringSync();
+  final published = File(publicPath).readAsStringSync();
+  expect(app, isNot(contains('http-equiv="refresh"')), reason: appPath);
+  expect(app, isNot(contains('rel="canonical"')), reason: appPath);
+  expect(
+    published,
+    contains('https://ayg.life/calonavi/legal/'),
+    reason: publicPath,
+  );
+  expect(legalBodyWithoutPublicRedirect(published), app, reason: publicPath);
+}
+
 void main() {
   test('iOS copy does not name another store or OS', () {
     final explanation = DailyCalorieTargetExplanation.sections
@@ -27,29 +58,26 @@ void main() {
     }
   });
 
-  test(
-    'Sign in with Apple and Health purpose strings are in the iOS target',
-    () {
-      final entitlements = File(
-        'ios/Runner/Runner.entitlements',
-      ).readAsStringSync();
-      expect(entitlements, contains('com.apple.developer.applesignin'));
-      expect(entitlements, contains('Default'));
+  test('Sign in with Apple and Health purpose strings are in the iOS target', () {
+    final entitlements = File(
+      'ios/Runner/Runner.entitlements',
+    ).readAsStringSync();
+    expect(entitlements, contains('com.apple.developer.applesignin'));
+    expect(entitlements, contains('Default'));
 
-      final plist = File('ios/Runner/Info.plist').readAsStringSync();
-      expect(plist, contains('NSHealthShareUsageDescription'));
-      expect(plist, contains('<key>NSHealthUpdateUsageDescription</key>'));
-      expect(
-        plist,
-        contains(
-          'カロナビはヘルスケアへデータを書き込みません。読み取りに使うヘルスケア連携ライブラリが更新の許可説明を必要とするため、この説明を表示しています。アプリが行うのは、生年月日、性別、身長、体重、アクティブエネルギー、ワークアウトの読み取りだけです。',
-        ),
-      );
-      expect(plist, contains('生年月日、性別、身長、体重、アクティブエネルギー、ワークアウト'));
-      expect(plist, isNot(contains('ヘルスケアへ書き込みません')));
-      expect(plist, isNot(contains('必要に応じてHealthデータを更新')));
-    },
-  );
+    final plist = File('ios/Runner/Info.plist').readAsStringSync();
+    expect(plist, contains('NSHealthShareUsageDescription'));
+    expect(plist, contains('<key>NSHealthUpdateUsageDescription</key>'));
+    expect(
+      plist,
+      contains(
+        'カロナビはヘルスケアへデータを書き込みません。読み取りに使うヘルスケア連携ライブラリが更新の許可説明を必要とするため、この説明を表示しています。アプリが行うのは、生年月日、性別、身長、体重、アクティブエネルギー、ワークアウトの読み取りだけです。',
+      ),
+    );
+    expect(plist, contains('生年月日、性別、身長、体重、アクティブエネルギー、ワークアウト'));
+    expect(plist, isNot(contains('ヘルスケアへ書き込みません')));
+    expect(plist, isNot(contains('必要に応じてHealthデータを更新')));
+  });
 
   test('published plus prices are the tax-included catalog', () {
     const sentence =
@@ -64,13 +92,13 @@ void main() {
     ]) {
       expect(File(path).readAsStringSync(), contains(sentence), reason: path);
     }
-    expect(
-      File('legal/terms.html').readAsStringSync(),
-      File('docs/legal/terms.html').readAsStringSync(),
+    expectPublicLegalMatchesAppCopy(
+      'legal/terms.html',
+      'docs/legal/terms.html',
     );
-    expect(
-      File('legal/tokushoho.html').readAsStringSync(),
-      File('docs/legal/tokushoho.html').readAsStringSync(),
+    expectPublicLegalMatchesAppCopy(
+      'legal/tokushoho.html',
+      'docs/legal/tokushoho.html',
     );
     expect(AppStrings.plusFallbackMonthlyPrice, '¥980');
     expect(AppStrings.plusFallbackHalfYearPrice, '¥4,900');
@@ -95,11 +123,12 @@ void main() {
       'アカウントを削除すると、氏名、メールアドレス、ログイン情報、生年月日、メモ、購入の取引番号との対応は消します。食事・運動・体重などの記録と操作の記録は、利用者IDとは別の番号を付け、サービスの改善のために残します。残すのは、性別、身長、体重、目標の種類、年代の幅、アカウントを作った月、プラン、集計から外すかどうか、削除した時刻（時まで）、食事の名前と量とカロリーとPFCと食品マスタの版、運動の名前と時間と消費カロリー、体重とその記録元、お酒の名前と量と単位と度数と総カロリーと純アルコール量とアルコール由来カロリー、ワークアウトの種目と消費カロリー、食品の検索語とその記録元、テンプレートを使った回数、コーチの提案を登録したかどうか、有料機能の操作（機能名と商品ID）、画面の操作、アプリの操作（発生元、系統、アプリの版）です。時刻は時までです。運動の検索語、テンプレートの名前と中身、メモの文面は残しません。運動の検索の記録元は残します。',
       'アカウントを削除すると、氏名、メールアドレス、ログイン情報、生年月日、メモ、購入の取引番号との対応は消します。食事・運動・体重などの記録と操作の記録は、利用者IDとは別の番号を付け、性別、身長、体重、食事の名前、食品の検索語などを含めて、サービスの改善のために残します。',
     ];
-    String? first;
+    expectPublicLegalMatchesAppCopy(
+      'legal/privacy.html',
+      'docs/legal/privacy.html',
+    );
     for (final path in ['legal/privacy.html', 'docs/legal/privacy.html']) {
       final html = File(path).readAsStringSync();
-      first ??= html;
-      expect(html, first, reason: path);
       for (final phrase in required) {
         expect(html, contains(phrase), reason: path);
       }
@@ -137,9 +166,9 @@ void main() {
       expect(text, contains('運動の検索の記録元は残します'), reason: path);
       expect(text, isNot(contains('画面とアプリの操作')), reason: path);
     }
-    expect(
-      File('legal/account-deletion.html').readAsStringSync(),
-      File('docs/legal/account-deletion.html').readAsStringSync(),
+    expectPublicLegalMatchesAppCopy(
+      'legal/account-deletion.html',
+      'docs/legal/account-deletion.html',
     );
     expect(
       AppStrings.accountDeletionConfirmBody,

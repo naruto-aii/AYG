@@ -839,7 +839,9 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
         activeEnergyBurnedKcal: (row['active_energy_burned_kcal'] as num?)
             ?.toDouble(),
         weightKg: (row['weight_kg'] as num?)?.toDouble(),
-        weightMeasuredAt: _optionalDate(row, 'weight_measured_at'),
+        weightMeasuredAt: row['weight_measured_at'] == null
+            ? null
+            : wallClockFromDb(row['weight_measured_at'] as String),
       ),
       mayWrite,
     );
@@ -876,7 +878,9 @@ class SupabaseDataSyncRepository implements DataSyncRepository {
       'user_id': userId,
       'active_energy_burned_kcal': snapshot.activeEnergyBurnedKcal,
       'weight_kg': snapshot.weightKg,
-      'weight_measured_at': snapshot.weightMeasuredAt?.toIso8601String(),
+      'weight_measured_at': snapshot.weightMeasuredAt == null
+          ? null
+          : wallClockToDb(snapshot.weightMeasuredAt!),
       'updated_at': DateTime.now().toIso8601String(),
     }, onConflict: 'user_id');
     if (!localWriteAllowed(mayWrite)) {

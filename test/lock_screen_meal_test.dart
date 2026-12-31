@@ -24,6 +24,9 @@ import 'mocks/mock_authentication_repository.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+  // フォント読み込みは、画面を出すテストより前に済ませる。
+  // テストの途中で読むと、閉じたあとに再レイアウトの予約が残る。
+  setUpAll(_loadZenMaru);
 
   test('widget figures move remaining as soon as a button is logged', () {
     const before = MealWidgetFigures(
@@ -1087,7 +1090,6 @@ void main() {
   testWidgets('widget settings can show four meals and one exercise', (
     tester,
   ) async {
-    await _loadZenMaru();
     final gateway = _MemoryGateway();
     gateway.config = LockScreenMealConfig(
       homeButtons: [

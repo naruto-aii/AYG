@@ -48,13 +48,18 @@ class AnalyticsHarness {
     final preferences = await SharedPreferences.getInstance();
     final resolved = transport ?? HoldingTransport();
     final resolvedBridge = bridge ?? MemoryNativeAnalyticsBridge();
-    final queue = AnalyticsQueue(isar: isar, maxPending: maxPending);
+    final resolvedClock = clock ?? () => DateTime.utc(2027, 1, 1);
+    final queue = AnalyticsQueue(
+      isar: isar,
+      maxPending: maxPending,
+      clock: resolvedClock,
+    );
     final service = AnalyticsService(
       preferences: preferences,
       queue: queue,
       transport: resolved,
       bridge: resolvedBridge,
-      clock: clock ?? () => DateTime.utc(2027, 1, 1),
+      clock: resolvedClock,
       appVersion: '1.0.0',
       appBuild: '1',
       osVersion: '18.0',

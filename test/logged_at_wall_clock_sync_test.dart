@@ -11,6 +11,7 @@ import 'package:ayg/repositories/isar/weight_repository.dart';
 import 'package:ayg/repositories/supabase/exercise_entry_row_mapper.dart';
 import 'package:ayg/repositories/supabase/food_master_row_mapper.dart';
 import 'package:ayg/utils/local_date.dart';
+import 'package:ayg/utils/record_timestamp.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:isar/isar.dart';
 
@@ -63,6 +64,7 @@ void main() {
   test('再インストール後の復元と同期を何度繰り返しても食事の日時がずれない', () async {
     final repo = FoodRepository(isar);
     var serverValue = '2026-10-08T01:17:18+00:00';
+    var timestampsAreUtc = false;
     for (var round = 0; round < 3; round++) {
       await repo.clearAll();
       final pulled = FoodMasterRowMapper.foodEntryFromRow({
@@ -71,14 +73,22 @@ void main() {
         'kcal_per_unit': 300,
         'quantity': 1,
         'logged_at': serverValue,
+        if (timestampsAreUtc) timestampsAreUtcColumn: true,
       });
       await repo.saveAll([pulled]);
       final local = (await repo.loadAll()).single;
       expect([local.loggedAt.day, local.loggedAt.hour, local.loggedAt.minute],
           [8, 1, 17], reason: 'round $round');
       final row = FoodMasterRowMapper.foodEntryToRow(local, userId: 'u1');
+      expect(row[timestampsAreUtcColumn], isTrue, reason: 'round $round');
       serverValue = _storeAsTimestamptz(row['logged_at'] as String);
-      expect(serverValue, '2026-10-08T01:17:18+00:00', reason: 'round $round');
+      timestampsAreUtc = true;
+      final shown = decodeRecordTimestamp(
+        serverValue,
+        timestampsAreUtc: true,
+      );
+      expect([shown.day, shown.hour, shown.minute], [8, 1, 17],
+          reason: 'round $round');
     }
   });
 
@@ -95,8 +105,8 @@ void main() {
       (await repo.loadAll()).single,
       userId: 'u1',
     );
+    expect(first[timestampsAreUtcColumn], isTrue);
     final stored = _storeAsTimestamptz(first['logged_at'] as String);
-    expect(stored, '2026-10-08T22:13:00+00:00');
     await repo.clearAll();
     await repo.saveAll([
       FoodMasterRowMapper.foodEntryFromRow({...first, 'logged_at': stored}),
@@ -107,6 +117,7 @@ void main() {
     );
     expect(_storeAsTimestamptz(again['logged_at'] as String), stored);
     final shown = (await repo.loadAll()).single.loggedAt;
+    expect([shown.day, shown.hour, shown.minute], [8, 22, 13]);
     expect(isLoggedOnLocalDay(shown, DateTime(2026, 10, 8)), isTrue);
     expect(isLoggedOnLocalDay(shown, DateTime(2026, 10, 9)), isFalse);
   });
@@ -116,6 +127,7 @@ void main() {
     final weights = WeightRepository(isar);
     var exerciseValue = '2026-10-08T08:20:40+00:00';
     var weightValue = '2026-10-08T07:05:00+00:00';
+    var timestampsAreUtc = false;
     for (var round = 0; round < 3; round++) {
       await exercises.clearAll();
       await exercises.saveAll([
@@ -125,27 +137,39 @@ void main() {
           'duration_min': 30,
           'burned_kcal': 120,
           'logged_at': exerciseValue,
+          if (timestampsAreUtc) timestampsAreUtcColumn: true,
         }),
       ]);
       final exercise = (await exercises.loadAll()).single;
-      exerciseValue = _storeAsTimestamptz(
-        ExerciseEntryRowMapper.toRow(exercise, userId: 'u1')['logged_at']
-            as String,
+      expect(
+        [exercise.loggedAt.day, exercise.loggedAt.hour, exercise.loggedAt.minute],
+        [8, 8, 20],
+        reason: 'round $round',
       );
-      expect(exerciseValue, '2026-10-08T08:20:40+00:00', reason: 'round $round');
+      final exerciseRow = ExerciseEntryRowMapper.toRow(exercise, userId: 'u1');
+      expect(exerciseRow[timestampsAreUtcColumn], isTrue, reason: 'round $round');
+      exerciseValue = _storeAsTimestamptz(exerciseRow['logged_at'] as String);
 
       await weights.clearAll();
       await weights.save(
         WeightEntry(
           id: 'w1',
           weightKg: 70,
-          recordedAt: wallClockFromDb(weightValue),
+          recordedAt: decodeRecordTimestamp(
+            weightValue,
+            timestampsAreUtc: timestampsAreUtc,
+          ),
           source: WeightSource.manual,
         ),
       );
       final weight = (await weights.loadAll()).single;
-      weightValue = _storeAsTimestamptz(wallClockToDb(weight.recordedAt));
-      expect(weightValue, '2026-10-08T07:05:00+00:00', reason: 'round $round');
+      expect(
+        [weight.recordedAt.day, weight.recordedAt.hour, weight.recordedAt.minute],
+        [8, 7, 5],
+        reason: 'round $round',
+      );
+      weightValue = _storeAsTimestamptz(encodeTimestamptz(weight.recordedAt));
+      timestampsAreUtc = true;
     }
   });
 }

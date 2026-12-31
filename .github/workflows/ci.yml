@@ -17,3 +17,5 @@ jobs:
       - run: flutter analyze --no-fatal-infos --no-fatal-warnings
       # integration は手元の Supabase / Docker が要る。無い環境では失敗するので外す。
       - run: flutter test --concurrency=1 --exclude-tags integration
+      # UTC の CI ではオフセット無し保存のずれが見えないので、日本時間でも往復を確認する。
+      - run: TZ=Asia/Tokyo flutter test test/record_timestamp_sync_test.dart test/home_daily_total_reload_test.dart test/history_grouping_test.dart

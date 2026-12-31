@@ -1,8 +1,10 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../models/workout_template.dart';
+import '../../utils/record_timestamp.dart';
 import '../postgrest_pages.dart';
 import 'supabase_error_mapper.dart';
+import 'utc_timestamp_upsert.dart';
 
 class SupabaseWorkoutTemplateRepository {
   SupabaseWorkoutTemplateRepository({SupabaseClient? client})
@@ -54,12 +56,26 @@ class SupabaseWorkoutTemplateRepository {
     required List<WorkoutTemplateItem> items,
   }) async {
     try {
-      await _client
-          .from('workout_templates')
-          .upsert(
-            _templateToRow(template, userId: userId),
-            onConflict: 'user_id,template_id',
-          );
+      final templateRow = _templateToRow(template, userId: userId);
+      await upsertWithTimestampFlagFallback(
+        sendUtc: () => _client
+            .from('workout_templates')
+            .upsert(templateRow, onConflict: 'user_id,template_id'),
+        sendLegacy: () => _client
+            .from('workout_templates')
+            .upsert(
+              withoutUtcTimestampFlag(
+                templateRow,
+                timestampKeys: const [
+                  'last_used_at',
+                  'created_at',
+                  'updated_at',
+                  'deleted_at',
+                ],
+              ),
+              onConflict: 'user_id,template_id',
+            ),
+      );
 
       if (items.isEmpty) {
         await _client
@@ -133,14 +149,22 @@ class SupabaseWorkoutTemplateRepository {
           WorkoutTemplateStatusX.tryParse(row['status'] as String?) ??
           WorkoutTemplateStatus.active,
       useCount: (row['use_count'] as num?)?.toInt() ?? 0,
-      lastUsedAt: row['last_used_at'] == null
-          ? null
-          : DateTime.parse(row['last_used_at'] as String),
-      createdAt: DateTime.parse(row['created_at'] as String),
-      updatedAt: DateTime.parse(row['updated_at'] as String),
-      deletedAt: row['deleted_at'] == null
-          ? null
-          : DateTime.parse(row['deleted_at'] as String),
+      lastUsedAt: decodeOptionalRecordTimestamp(
+        row['last_used_at'],
+        timestampsAreUtc: readTimestampsAreUtc(row),
+      ),
+      createdAt: decodeRecordTimestamp(
+        row['created_at'],
+        timestampsAreUtc: readTimestampsAreUtc(row),
+      ),
+      updatedAt: decodeRecordTimestamp(
+        row['updated_at'],
+        timestampsAreUtc: readTimestampsAreUtc(row),
+      ),
+      deletedAt: decodeOptionalRecordTimestamp(
+        row['deleted_at'],
+        timestampsAreUtc: readTimestampsAreUtc(row),
+      ),
     );
   }
 
@@ -173,10 +197,15 @@ class SupabaseWorkoutTemplateRepository {
       'normalized_name': template.normalizedName,
       'status': template.status.storageValue,
       'use_count': template.useCount,
-      'last_used_at': template.lastUsedAt?.toIso8601String(),
-      'created_at': template.createdAt.toIso8601String(),
-      'updated_at': template.updatedAt.toIso8601String(),
-      'deleted_at': template.deletedAt?.toIso8601String(),
+      'last_used_at': template.lastUsedAt == null
+          ? null
+          : encodeTimestamptz(template.lastUsedAt!),
+      'created_at': encodeTimestamptz(template.createdAt),
+      'updated_at': encodeTimestamptz(template.updatedAt),
+      'deleted_at': template.deletedAt == null
+          ? null
+          : encodeTimestamptz(template.deletedAt!),
+      timestampsAreUtcColumn: true,
     };
   }
 

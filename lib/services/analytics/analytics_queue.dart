@@ -5,23 +5,29 @@ import 'analytics_event.dart';
 
 /// 端末の送信待ち。上限を超えたら一番古いものから捨てる。
 class AnalyticsQueue {
-  AnalyticsQueue({required Isar isar, this.maxPending = defaultCap})
-    : _isar = isar;
+  AnalyticsQueue({
+    required Isar isar,
+    this.maxPending = defaultCap,
+    DateTime Function()? clock,
+  }) : _isar = isar,
+       _clock = clock ?? DateTime.now;
 
   static const int defaultCap = 20000;
 
   final Isar _isar;
   final int maxPending;
+  final DateTime Function() _clock;
   int droppedOverflow = 0;
 
   Future<void> enqueue(AnalyticsEvent event) async {
+    final now = _clock().toUtc();
     final row = PendingAnalyticsEvent()
       ..eventId = event.eventId
       ..userId = event.userId
       ..json = event.encode()
-      ..createdAt = DateTime.now().toUtc()
+      ..createdAt = now
       ..attempts = 0
-      ..nextAttemptAt = DateTime.now().toUtc()
+      ..nextAttemptAt = now
       ..quarantined = false;
     await _isar.writeTxn(() async {
       await _isar.pendingAnalyticsEvents.putByEventId(row);
@@ -54,7 +60,7 @@ class AnalyticsQueue {
     required bool countAttempt,
     DateTime? now,
   }) async {
-    final stamp = (now ?? DateTime.now()).toUtc();
+    final stamp = (now ?? _clock()).toUtc();
     await _isar.writeTxn(() async {
       for (final row in rows) {
         if (countAttempt) {

@@ -13,9 +13,7 @@ import '../contracts/saved_food_remote_store.dart';
 import '../exceptions/food_master_exceptions.dart';
 import 'supabase_error_mapper.dart';
 import '../postgrest_pages.dart';
-import '../../utils/record_timestamp.dart';
 import 'food_master_row_mapper.dart';
-import 'utc_timestamp_upsert.dart';
 
 /// Supabase 上の saved_foods 操作（public 取得・publish RPC 含む）。
 class SupabaseSavedFoodRepository implements SavedFoodRemoteStore {
@@ -37,24 +35,11 @@ class SupabaseSavedFoodRepository implements SavedFoodRemoteStore {
         ),
         userId: userId,
       );
-      final row = await upsertWithTimestampFlagFallback(
-        sendUtc: () => _client
-            .from('saved_foods')
-            .upsert(payload, onConflict: 'user_id,food_id')
-            .select()
-            .single(),
-        sendLegacy: () => _client
-            .from('saved_foods')
-            .upsert(
-              withoutUtcTimestampFlag(
-                payload,
-                timestampKeys: _savedFoodTimestampKeys,
-              ),
-              onConflict: 'user_id,food_id',
-            )
-            .select()
-            .single(),
-      );
+      final row = await _client
+          .from('saved_foods')
+          .upsert(payload, onConflict: 'user_id,food_id')
+          .select()
+          .single();
       return FoodMasterRowMapper.savedFoodFromRow(row);
     } on PostgrestException catch (error) {
       final mapped = SavedFoodPersistenceException.fromPostgrest(
@@ -85,27 +70,13 @@ class SupabaseSavedFoodRepository implements SavedFoodRemoteStore {
   }) async {
     try {
       final payload = FoodMasterRowMapper.savedFoodToRow(food, userId: userId);
-      final row = await upsertWithTimestampFlagFallback(
-        sendUtc: () => _client
-            .from('saved_foods')
-            .update(payload)
-            .eq('user_id', userId)
-            .eq('food_id', food.foodId)
-            .select()
-            .single(),
-        sendLegacy: () => _client
-            .from('saved_foods')
-            .update(
-              withoutUtcTimestampFlag(
-                payload,
-                timestampKeys: _savedFoodTimestampKeys,
-              ),
-            )
-            .eq('user_id', userId)
-            .eq('food_id', food.foodId)
-            .select()
-            .single(),
-      );
+      final row = await _client
+          .from('saved_foods')
+          .update(payload)
+          .eq('user_id', userId)
+          .eq('food_id', food.foodId)
+          .select()
+          .single();
       return FoodMasterRowMapper.savedFoodFromRow(row);
     } catch (error) {
       throw SupabaseErrorMapper.map(error, context: 'saved_foods update');
@@ -172,24 +143,17 @@ class SupabaseSavedFoodRepository implements SavedFoodRemoteStore {
       return;
     }
     try {
-      final rows = [
-        for (final food in foods)
-          FoodMasterRowMapper.savedFoodToRow(food, userId: userId),
-      ];
-      await upsertWithTimestampFlagFallback(
-        sendUtc: () => _client
-            .from('saved_foods')
-            .upsert(rows, onConflict: 'user_id,food_id'),
-        sendLegacy: () => _client
-            .from('saved_foods')
-            .upsert(
-              legacyTimestampRows(
-                rows,
-                timestampKeys: _savedFoodTimestampKeys,
-              ),
-              onConflict: 'user_id,food_id',
-            ),
-      );
+      await _client
+          .from('saved_foods')
+          .upsert(
+            foods
+                .map(
+                  (food) =>
+                      FoodMasterRowMapper.savedFoodToRow(food, userId: userId),
+                )
+                .toList(),
+            onConflict: 'user_id,food_id',
+          );
     } catch (error) {
       throw SupabaseErrorMapper.map(error, context: 'saved_foods push');
     }
@@ -477,10 +441,3 @@ class SupabaseSavedFoodRepository implements SavedFoodRemoteStore {
     );
   }
 }
-
-const _savedFoodTimestampKeys = [
-  'last_used_at',
-  'created_at',
-  'updated_at',
-  'deleted_at',
-];

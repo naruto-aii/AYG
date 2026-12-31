@@ -83,8 +83,10 @@ void main() {
       expect(groups.first.items.map((entry) => entry.id), ['1', '2']);
     });
 
-    test('keeps a decoded evening meal on that local calendar day', () {
-      final loggedAt = DateTime(2026, 7, 20, 20, 15);
+    test('keeps a reloaded UTC civil clock on that calendar day', () {
+      // Supabase はオフセット無しで保存した壁時計を UTC として返す。
+      // toLocal() で翌日に送らず、保存された時計の日付のまま束ねる。
+      final loggedAt = DateTime.utc(2026, 7, 20, 15);
       final entries = [
         FoodEntry(
           id: '1',
@@ -94,15 +96,15 @@ void main() {
         ),
       ];
 
-      final localDay = localDayStart(loggedAt);
+      final civilDay = localDayStart(loggedAt);
       final groups = groupFoodEntriesByDate(
         entries,
-        referenceDate: localDay,
+        referenceDate: civilDay,
         todayOnly: false,
       );
 
       expect(groups, hasLength(1));
-      expect(groups.first.date, localDay);
+      expect(groups.first.date, civilDay);
       expect(groups.first.items.single.id, '1');
     });
   });

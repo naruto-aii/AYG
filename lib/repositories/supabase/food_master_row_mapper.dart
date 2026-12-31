@@ -10,13 +10,12 @@ import '../../models/food_visibility.dart';
 import '../../models/meal_template.dart';
 import '../../models/moderation_status.dart';
 import '../../models/saved_food.dart';
-import '../../utils/record_timestamp.dart';
+import '../../utils/local_date.dart';
 
 class FoodMasterRowMapper {
   const FoodMasterRowMapper._();
 
   static SavedFood savedFoodFromRow(Map<String, dynamic> row) {
-    final utc = readTimestampsAreUtc(row);
     return SavedFood(
       foodId: row['food_id'] as String,
       ownerUserId: row['user_id'] as String,
@@ -51,24 +50,12 @@ class FoodMasterRowMapper {
       copiedFromFoodId: row['copied_from_food_id'] as String?,
       copiedFromOwnerUserId: row['copied_from_owner_user_id'] as String?,
       useCount: (row['use_count'] as num?)?.toInt() ?? 0,
-      lastUsedAt: decodeOptionalRecordTimestamp(
-        row['last_used_at'],
-        timestampsAreUtc: utc,
-      ),
+      lastUsedAt: _parseWallClock(row['last_used_at']),
       reportCount: (row['report_count'] as num?)?.toInt() ?? 0,
       version: (row['version'] as num?)?.toInt() ?? 1,
-      createdAt: decodeRecordTimestamp(
-        row['created_at'],
-        timestampsAreUtc: utc,
-      ),
-      updatedAt: decodeRecordTimestamp(
-        row['updated_at'],
-        timestampsAreUtc: utc,
-      ),
-      deletedAt: decodeOptionalRecordTimestamp(
-        row['deleted_at'],
-        timestampsAreUtc: utc,
-      ),
+      createdAt: wallClockFromDb(row['created_at'] as String),
+      updatedAt: DateTime.parse(row['updated_at'] as String),
+      deletedAt: _parseWallClock(row['deleted_at']),
     );
   }
 
@@ -102,19 +89,17 @@ class FoodMasterRowMapper {
       'use_count': food.useCount,
       'last_used_at': food.lastUsedAt == null
           ? null
-          : encodeTimestamptz(food.lastUsedAt!),
+          : wallClockToDb(food.lastUsedAt!),
       'version': food.version,
-      'created_at': encodeTimestamptz(food.createdAt),
-      'updated_at': encodeTimestamptz(food.updatedAt),
+      'created_at': wallClockToDb(food.createdAt),
+      'updated_at': food.updatedAt.toIso8601String(),
       'deleted_at': food.deletedAt == null
           ? null
-          : encodeTimestamptz(food.deletedAt!),
-      timestampsAreUtcColumn: true,
+          : wallClockToDb(food.deletedAt!),
     };
   }
 
   static MealTemplate mealTemplateFromRow(Map<String, dynamic> row) {
-    final utc = readTimestampsAreUtc(row);
     return MealTemplate(
       templateId: row['template_id'] as String,
       ownerUserId: row['user_id'] as String,
@@ -135,27 +120,12 @@ class FoodMasterRowMapper {
             row['dependency_status'] as String?,
           ) ??
           TemplateDependencyStatus.ok,
-      lastValidatedAt: decodeOptionalRecordTimestamp(
-        row['last_validated_at'],
-        timestampsAreUtc: utc,
-      ),
+      lastValidatedAt: _parseWallClock(row['last_validated_at']),
       useCount: (row['use_count'] as num?)?.toInt() ?? 0,
-      lastUsedAt: decodeOptionalRecordTimestamp(
-        row['last_used_at'],
-        timestampsAreUtc: utc,
-      ),
-      createdAt: decodeRecordTimestamp(
-        row['created_at'],
-        timestampsAreUtc: utc,
-      ),
-      updatedAt: decodeRecordTimestamp(
-        row['updated_at'],
-        timestampsAreUtc: utc,
-      ),
-      deletedAt: decodeOptionalRecordTimestamp(
-        row['deleted_at'],
-        timestampsAreUtc: utc,
-      ),
+      lastUsedAt: _parseWallClock(row['last_used_at']),
+      createdAt: DateTime.parse(row['created_at'] as String),
+      updatedAt: DateTime.parse(row['updated_at'] as String),
+      deletedAt: _parseWallClock(row['deleted_at']),
     );
   }
 
@@ -177,16 +147,15 @@ class FoodMasterRowMapper {
       'dependency_status': template.dependencyStatus.storageValue,
       'last_validated_at': template.lastValidatedAt == null
           ? null
-          : encodeTimestamptz(template.lastValidatedAt!),
+          : wallClockToDb(template.lastValidatedAt!),
       'use_count': template.useCount,
       'last_used_at': template.lastUsedAt == null
           ? null
-          : encodeTimestamptz(template.lastUsedAt!),
-      'updated_at': encodeTimestamptz(template.updatedAt),
+          : wallClockToDb(template.lastUsedAt!),
+      'updated_at': template.updatedAt.toIso8601String(),
       'deleted_at': template.deletedAt == null
           ? null
-          : encodeTimestamptz(template.deletedAt!),
-      timestampsAreUtcColumn: true,
+          : wallClockToDb(template.deletedAt!),
     };
   }
 
@@ -211,10 +180,7 @@ class FoodMasterRowMapper {
             row['item_dependency_status'] as String?,
           ) ??
           ItemDependencyStatus.available,
-      snapshotSavedAt: decodeRecordTimestamp(
-        row['snapshot_saved_at'],
-        timestampsAreUtc: readTimestampsAreUtc(row),
-      ),
+      snapshotSavedAt: wallClockFromDb(row['snapshot_saved_at'] as String),
     );
   }
 
@@ -239,8 +205,7 @@ class FoodMasterRowMapper {
       'consumed_amount': item.consumedAmount,
       'sort_order': item.sortOrder,
       'item_dependency_status': item.itemDependencyStatus.storageValue,
-      'snapshot_saved_at': encodeTimestamptz(item.snapshotSavedAt),
-      timestampsAreUtcColumn: true,
+      'snapshot_saved_at': wallClockToDb(item.snapshotSavedAt),
     };
   }
 
@@ -275,10 +240,7 @@ class FoodMasterRowMapper {
           ?.toInt(),
       memo: _blankToNull(row['memo'] as String?),
       recordOrigin: _blankToNull(row['record_origin'] as String?),
-      loggedAt: decodeRecordTimestamp(
-        row['logged_at'],
-        timestampsAreUtc: readTimestampsAreUtc(row),
-      ),
+      loggedAt: wallClockFromDb(row['logged_at'] as String),
     );
   }
 
@@ -309,8 +271,7 @@ class FoodMasterRowMapper {
       'source_saved_food_version': entry.sourceSavedFoodVersion,
       'memo': _blankToNull(entry.memo),
       'record_origin': _blankToNull(entry.recordOrigin),
-      'logged_at': encodeTimestamptz(entry.loggedAt),
-      timestampsAreUtcColumn: true,
+      'logged_at': wallClockToDb(entry.loggedAt),
     };
   }
 
@@ -360,10 +321,7 @@ class FoodMasterRowMapper {
       totalCalories: (row['total_calories'] as num).toDouble(),
       pureAlcoholGrams: (row['pure_alcohol_grams'] as num).toDouble(),
       alcoholCalories: (row['alcohol_calories'] as num).toDouble(),
-      consumedAt: decodeRecordTimestamp(
-        row['consumed_at'],
-        timestampsAreUtc: readTimestampsAreUtc(row),
-      ),
+      consumedAt: wallClockFromDb(row['consumed_at'] as String),
     );
   }
 
@@ -381,9 +339,15 @@ class FoodMasterRowMapper {
       'total_calories': entry.totalCalories,
       'pure_alcohol_grams': entry.pureAlcoholGrams,
       'alcohol_calories': entry.alcoholCalories,
-      'consumed_at': encodeTimestamptz(entry.consumedAt),
-      timestampsAreUtcColumn: true,
+      'consumed_at': wallClockToDb(entry.consumedAt),
     };
+  }
+
+  static DateTime? _parseWallClock(Object? raw) {
+    if (raw == null) {
+      return null;
+    }
+    return wallClockFromDb(raw as String);
   }
 }
 

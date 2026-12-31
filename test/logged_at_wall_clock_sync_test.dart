@@ -31,7 +31,11 @@ void main() {
   setUp(() async {
     dir = await Directory.systemTemp.createTemp('wall_clock_sync');
     isar = await Isar.open(
-      [FoodEntryEntitySchema, ExerciseEntryEntitySchema, WeightEntryEntitySchema],
+      [
+        FoodEntryEntitySchema,
+        ExerciseEntryEntitySchema,
+        WeightEntryEntitySchema,
+      ],
       directory: dir.path,
       name: 'wall_clock_${DateTime.now().microsecondsSinceEpoch}',
     );
@@ -57,8 +61,10 @@ void main() {
     ).toLocal();
     expect(wallClockToDb(viaIsar), '2026-10-08T01:17:18.000');
     // 古い経路の UTC 値も、年月日時刻をそのまま壁時計として送る。
-    expect(wallClockToDb(DateTime.utc(2026, 10, 8, 1, 17, 18)),
-        '2026-10-08T01:17:18.000');
+    expect(
+      wallClockToDb(DateTime.utc(2026, 10, 8, 1, 17, 18)),
+      '2026-10-08T01:17:18.000',
+    );
   });
 
   test('再インストール後の復元と同期を何度繰り返しても食事の日時がずれない', () async {
@@ -77,18 +83,21 @@ void main() {
       });
       await repo.saveAll([pulled]);
       final local = (await repo.loadAll()).single;
-      expect([local.loggedAt.day, local.loggedAt.hour, local.loggedAt.minute],
-          [8, 1, 17], reason: 'round $round');
+      expect(
+        [local.loggedAt.day, local.loggedAt.hour, local.loggedAt.minute],
+        [8, 1, 17],
+        reason: 'round $round',
+      );
       final row = FoodMasterRowMapper.foodEntryToRow(local, userId: 'u1');
       expect(row[timestampsAreUtcColumn], isTrue, reason: 'round $round');
       serverValue = _storeAsTimestamptz(row['logged_at'] as String);
       timestampsAreUtc = true;
-      final shown = decodeRecordTimestamp(
-        serverValue,
-        timestampsAreUtc: true,
+      final shown = decodeRecordTimestamp(serverValue, timestampsAreUtc: true);
+      expect(
+        [shown.day, shown.hour, shown.minute],
+        [8, 1, 17],
+        reason: 'round $round',
       );
-      expect([shown.day, shown.hour, shown.minute], [8, 1, 17],
-          reason: 'round $round');
     }
   });
 
@@ -142,12 +151,20 @@ void main() {
       ]);
       final exercise = (await exercises.loadAll()).single;
       expect(
-        [exercise.loggedAt.day, exercise.loggedAt.hour, exercise.loggedAt.minute],
+        [
+          exercise.loggedAt.day,
+          exercise.loggedAt.hour,
+          exercise.loggedAt.minute,
+        ],
         [8, 8, 20],
         reason: 'round $round',
       );
       final exerciseRow = ExerciseEntryRowMapper.toRow(exercise, userId: 'u1');
-      expect(exerciseRow[timestampsAreUtcColumn], isTrue, reason: 'round $round');
+      expect(
+        exerciseRow[timestampsAreUtcColumn],
+        isTrue,
+        reason: 'round $round',
+      );
       exerciseValue = _storeAsTimestamptz(exerciseRow['logged_at'] as String);
 
       await weights.clearAll();
@@ -164,7 +181,11 @@ void main() {
       );
       final weight = (await weights.loadAll()).single;
       expect(
-        [weight.recordedAt.day, weight.recordedAt.hour, weight.recordedAt.minute],
+        [
+          weight.recordedAt.day,
+          weight.recordedAt.hour,
+          weight.recordedAt.minute,
+        ],
         [8, 7, 5],
         reason: 'round $round',
       );

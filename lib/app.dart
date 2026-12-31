@@ -5,20 +5,22 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import 'constants/app_strings.dart';
+import 'models/health_profile_data.dart';
 import 'repositories/authentication_repository.dart';
 import 'repositories/health_repository.dart';
 import 'screens/auth/login_screen.dart';
-import 'screens/consent/analytics_consent_screen.dart';
-import 'screens/onboarding/health_setup_screen.dart';
+import 'screens/legal/terms_agreement_screen.dart';
+import 'screens/onboarding/basic_info_screen.dart';
 import 'screens/shell/main_shell_screen.dart';
 import 'services/analytics/analytics.dart';
 import 'services/analytics/analytics_runtime.dart';
+import 'services/analytics/analytics_service.dart';
 import 'services/analytics/catalog_actions.dart';
 import 'services/open_food_facts_service.dart';
 import 'state/app_controller.dart';
 import 'screens/splash/splash_screen.dart';
 import 'theme/app_theme.dart';
-import 'widgets/common/keyboard_done_bar.dart';
+import 'widgets/layout/app_frame.dart';
 import 'widgets/startup/app_startup_gate.dart';
 
 class AygApp extends StatefulWidget {
@@ -105,6 +107,29 @@ class _AygAppState extends State<AygApp> with WidgetsBindingObserver {
     }
   }
 
+  bool _analyticsStarting = false;
+
+  /// 利用規約に同意した人は、利用状況の記録を始める。
+  ///
+  /// 解析だけの同意画面は出さない。プライバシーポリシー 3-2 に書いた範囲で記録する。
+  /// 設定の「規約とポリシー」→「利用状況の記録」で止めた人には何もしない。
+  void _startAnalyticsAfterAgreement() {
+    final analytics = Analytics.service;
+    if (analytics == null || analytics.consentDecided || _analyticsStarting) {
+      return;
+    }
+    _analyticsStarting = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      try {
+        await analytics.grantConsent(surface: analyticsAgreementSurface);
+        await AnalyticsRuntime.lifecycle?.onColdStart();
+        await AnalyticsRuntime.ads?.captureOnce();
+      } finally {
+        _analyticsStarting = false;
+      }
+    });
+  }
+
   Future<void> _coldStart() async {
     final service = Analytics.service;
     if (service != null && service.consented) {
@@ -122,8 +147,11 @@ class _AygAppState extends State<AygApp> with WidgetsBindingObserver {
   Future<void> _resumePaidFeatures() async {
     await Analytics.service?.importNativePending();
     await widget.controller.refreshPaidEntitlement();
-    await widget.controller.syncLockScreenMeals();
-    await widget.controller.syncSiriVoiceLogs();
+    // 同意の前は待ち行列を消さない。同意のあとの同期が、アカウントを切り分けてから取り込む。
+    if (widget.controller.mayImportNativeMealQueues) {
+      await widget.controller.syncLockScreenMeals();
+      await widget.controller.syncSiriVoiceLogs();
+    }
     await widget.controller.flushUnsentRecords();
     await Analytics.service?.flush();
   }
@@ -153,14 +181,7 @@ class _AygAppState extends State<AygApp> with WidgetsBindingObserver {
       navigatorObservers: [
         if (AnalyticsRuntime.routes != null) AnalyticsRuntime.routes!,
       ],
-      builder: (context, child) {
-        return Stack(
-          children: [
-            if (child != null) child,
-            const KeyboardDoneBar(),
-          ],
-        );
-      },
+      builder: buildCalonaviFrame,
       home: _buildHome(),
     );
   }
@@ -170,36 +191,44 @@ class _AygAppState extends State<AygApp> with WidgetsBindingObserver {
     final app = ListenableBuilder(
       listenable: controller,
       builder: (context, child) {
-        if (controller.isInitializing ||
-            (controller.isAuthenticated && controller.isSyncInProgress)) {
-          return const AppStartupLoadingScreen();
-        }
-
-        final analytics = Analytics.service;
-        if (analytics != null && !analytics.consentDecided) {
-          return AnalyticsConsentScreen(
-            onDecide: (cooperate) async {
-              if (cooperate) {
-                await analytics.grantConsent(surface: 'first_launch');
-                await AnalyticsRuntime.lifecycle?.onColdStart();
-                await AnalyticsRuntime.ads?.captureOnce();
-              } else {
-                await analytics.declineConsent(surface: 'first_launch');
-              }
-              if (mounted) {
-                setState(() {});
-              }
-            },
-          );
-        }
-
         if (!controller.isAuthenticated) {
+          if (controller.isInitializing) {
+            return const AppStartupLoadingScreen();
+          }
           return LoginScreen(
             controller: controller,
             authenticationRepository: widget.authenticationRepository,
             authStorageAvailable: widget.authStorageAvailable,
           );
         }
+
+        // このアカウントが今の版に未同意なら、アプリの前に同意画面を出す。
+        // 押すまで同期も AI も始めない。同意済みならここを通さない。
+        if (controller.requiresTermsAgreement) {
+          return TermsAgreementScreen(
+            controller: controller,
+            authenticationRepository: widget.authenticationRepository,
+          );
+        }
+
+        // 初回同期は止めない。止まって見える通信でも、再試行とログアウトは押せる。
+        // 初回が終わったあとのトークン更新では、利用中の画面をこの読み込みに戻さない。
+        if (controller.isSyncInProgress &&
+            !controller.hasInitialSyncCompleted) {
+          return AppInitialSyncScreen(
+            message: controller.sessionBlockMessage,
+            onRetry: () => controller.retryAuthenticatedSync(),
+            onLogout: () => controller.logout(),
+          );
+        }
+
+        if (controller.isInitializing || controller.termsCheckPending) {
+          return const AppStartupLoadingScreen();
+        }
+
+        // ログイン（利用規約とプライバシーポリシーへの同意）のあとに記録を始める。
+        // 以前に設定で止めた人（denied）はそのまま。
+        _startAnalyticsAfterAgreement();
 
         if (controller.requiresSyncRetry) {
           return AppSyncRetryScreen(
@@ -209,11 +238,12 @@ class _AygAppState extends State<AygApp> with WidgetsBindingObserver {
         }
 
         if (controller.requiresOnboarding) {
-          return HealthSetupScreen(
+          return BasicInfoScreen(
             controller: controller,
             openFoodFactsService: widget.openFoodFactsService,
-            healthRepository: widget.healthRepository,
+            healthPrefill: HealthProfileData.empty,
             authenticationRepository: widget.authenticationRepository,
+            healthRepository: widget.healthRepository,
           );
         }
 

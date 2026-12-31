@@ -6,6 +6,9 @@ import '../services/subscription_offer.dart';
 abstract class SubscriptionRepository {
   bool get isPlusActive;
 
+  /// debug / profile の見本だけ真。release の購入判定には使わない。
+  bool get previewsPaidLocally => false;
+
   Stream<bool> get plusChanges;
 
   /// ストアが商品IDを返した加入。期限だけの端末キャッシュは含めない。
@@ -23,6 +26,14 @@ abstract class SubscriptionRepository {
   Future<SubscriptionOfferings> loadOfferings();
 
   Future<void> restore();
+
+  /// ストアでは有料なのに署名付き取引が無いとき、復元で JWS を取り直す。
+  ///
+  /// 起動時の `Transaction.all` はレシートを返さない。`Transaction.currentEntitlements`
+  /// は復元の中でだけ読める。取れなくても、制限時間で打ち切って例外は出さない。
+  Future<void> recoverMissingSignedTransactions({
+    Duration timeout = const Duration(seconds: 10),
+  }) async {}
 
   /// Re-read the store, then recompute Plus from the clock.
   /// A no-op where there is no store.
@@ -42,10 +53,4 @@ abstract class SubscriptionRepository {
 
   /// 選んだプランの商品IDでストアの購入を開く。未選択では呼ばない。
   Future<void> purchasePlan(PlusPlan plan);
-
-  /// `--dart-define=CALONAVI_TEST_PURCHASE=true` のビルドだけ true。
-  bool get testPurchaseToggleEnabled => false;
-
-  /// テスト用の有料を消す。フラグが無いビルドでは何もしない。
-  Future<void> clearTestPurchase() async {}
 }

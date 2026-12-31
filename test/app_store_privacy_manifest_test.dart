@@ -38,22 +38,41 @@ void main() {
       'NSPrivacyCollectedDataTypeDeviceID',
       'NSPrivacyCollectedDataTypeAdvertisingData',
     ];
-    for (final type in [...collected, ...analyticsOnly]) {
+    const functionalityOnly = ['NSPrivacyCollectedDataTypePhotosorVideos'];
+    for (final type in [...collected, ...analyticsOnly, ...functionalityOnly]) {
       expect(manifest, contains(type), reason: type);
     }
     expect(
       'NSPrivacyCollectedDataTypePurposeAppFunctionality'.allMatches(manifest),
-      hasLength(collected.length),
+      hasLength(collected.length + functionalityOnly.length),
     );
+    const noAnalytics = [
+      'NSPrivacyCollectedDataTypeHealth',
+      'NSPrivacyCollectedDataTypeFitness',
+      'NSPrivacyCollectedDataTypeSensitiveInfo',
+    ];
     expect(
       'NSPrivacyCollectedDataTypePurposeAnalytics'.allMatches(manifest),
-      hasLength(collected.length + analyticsOnly.length),
+      hasLength(collected.length + analyticsOnly.length - noAnalytics.length),
     );
+    for (final type in noAnalytics) {
+      final start = manifest.indexOf(type);
+      final end = manifest.indexOf('</dict>', start);
+      final block = manifest.substring(start, end);
+      expect(block, contains('NSPrivacyCollectedDataTypePurposeAppFunctionality'));
+      expect(
+        block,
+        isNot(contains('NSPrivacyCollectedDataTypePurposeAnalytics')),
+        reason: type,
+      );
+    }
     expect(manifest, contains('<key>NSPrivacyTracking</key>\n\t<false/>'));
     expect(
       '<key>NSPrivacyCollectedDataTypeTracking</key>\n\t\t\t<false/>'
           .allMatches(manifest),
-      hasLength(collected.length + analyticsOnly.length),
+      hasLength(
+        collected.length + analyticsOnly.length + functionalityOnly.length,
+      ),
     );
     expect(
       manifest,
@@ -72,6 +91,13 @@ void main() {
     expect(pubspec, isNot(contains('google_mobile_ads')));
     expect(pubspec, isNot(contains('app_tracking_transparency')));
     expect(worksheet, contains('広告SDKは入れていません'));
+    expect(
+      worksheet,
+      contains('健康、フィットネス、性別（機微な情報）は、分析の目的には使いません'),
+    );
+    expect(worksheet, contains('| 健康 | はい | いいえ | アプリの機能 |'));
+    expect(worksheet, contains('| フィットネス | はい | いいえ | アプリの機能 |'));
+    expect(worksheet, contains('| 機微な情報 | はい | いいえ | アプリの機能 |'));
     expect(worksheet, contains('ヘルスケア由来のデータ'));
     expect(worksheet, contains('広告に使いません'));
     expect(worksheet, contains('追跡もしません'));

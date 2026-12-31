@@ -239,37 +239,111 @@ void main() {
     expect(preferences.getString('coach_proposal_outbox'), isNull);
   });
 
-  test('entitlement payload is ready for the table', () async {
+  test('purchase and restore send the signed transaction and do not write the table', () async {
     SharedPreferences.setMockInitialValues({});
     final preferences = await SharedPreferences.getInstance();
-    Map<String, dynamic>? saved;
+    final writes = <String>[];
+    final verified = <List<String>>[];
     final usage = SupabaseUsageRecordRepository(
       preferences: preferences,
       currentUserId: () => '11111111-1111-4111-8111-111111111111',
       upsertRow: (table, row) async {
-        saved = {'table': table, ...row};
+        writes.add(table);
+      },
+      insertRow: (table, row) async {
+        writes.add(table);
+      },
+      verifyStoreTransactions: (signed) async {
+        verified.add(signed);
+        return const StoreEntitlementVerification(
+          outcome: StoreVerifyOutcome.accepted,
+          plus: true,
+        );
       },
     );
+    const signed = 'header.payload.signature';
     await usage.syncPlusEntitlements(
       confirmed: [
         SubscriptionEntitlementRecord(
           productId: SubscriptionCatalog.monthlyProductId,
           expiresAt: DateTime.utc(2027, 1, 1),
+          signedTransaction: signed,
+        ),
+      ],
+      inactive: [
+        SubscriptionEntitlementRecord(
+          productId: SubscriptionCatalog.yearlyProductId,
+          expiresAt: DateTime.utc(2026, 1, 1),
+          signedTransaction: 'restore.payload.signature',
+        ),
+      ],
+      authoritative: true,
+    );
+    expect(writes, isEmpty);
+    expect(verified, [
+      [signed, 'restore.payload.signature'],
+    ]);
+    expect(
+      preferences.getString('usage_event_outbox'),
+      isNot(contains('calonavi_plus_entitlements')),
+    );
+
+    await usage.syncPlusEntitlements(
+      confirmed: [
+        SubscriptionEntitlementRecord(
+          productId: SubscriptionCatalog.monthlyProductId,
+          expiresAt: DateTime.utc(2099, 1, 1),
         ),
       ],
       inactive: const [],
-      authoritative: false,
+      authoritative: true,
     );
-    expect(saved?['table'], 'calonavi_plus_entitlements');
-    expect(saved?['product_id'], SubscriptionCatalog.monthlyProductId);
-    expect(saved?['status'], 'active');
-    expect(saved?['advertising_use'], isFalse);
-    expect(saved?.containsKey('memo'), isFalse);
+    expect(verified, hasLength(1));
+    expect(writes, isEmpty);
+  });
+
+  test('a build 11 reader still accepts a body that gained plus', () {
+    const added = {
+      'ok': true,
+      'plus': false,
+      'expiresAt': null,
+    };
+    expect(build11VerifySucceeded(invokeThrew: false, data: added), isTrue);
+    expect(added['ok'], isTrue);
+    expect(added.containsKey('code'), isFalse);
+
+    final closed = storeVerificationFromResponse(added);
+    expect(closed.outcome, StoreVerifyOutcome.accepted);
+    expect(closed.plus, isFalse);
+    expect(closed.expiresAt, isNull);
+
+    final previous = storeVerificationFromResponse(const {'ok': true});
+    expect(previous.outcome, StoreVerifyOutcome.accepted);
+    expect(previous.plus, isNull);
+
+    final open = storeVerificationFromResponse(const {
+      'ok': true,
+      'plus': true,
+      'expiresAt': '2099-01-01T00:00:00.000Z',
+    });
+    expect(open.plus, isTrue);
+    expect(open.expiresAt, DateTime.utc(2099));
+
+    expect(
+      build11VerifySucceeded(
+        invokeThrew: true,
+        data: const {'ok': false, 'code': 'bound_to_other_user'},
+      ),
+      isFalse,
+    );
   });
 }
 
 class _CountingUsage implements UsageRecordRepository {
   var flushes = 0;
+
+  @override
+  bool get syncsStoreEntitlements => true;
 
   @override
   Future<void> flushPending() async {
@@ -300,12 +374,14 @@ class _CountingUsage implements UsageRecordRepository {
   }) async {}
 
   @override
-  Future<void> syncPlusEntitlements({
+  Future<StoreEntitlementVerification> syncPlusEntitlements({
     required List<SubscriptionEntitlementRecord> confirmed,
     required List<SubscriptionEntitlementRecord> inactive,
     required bool authoritative,
     DateTime? now,
-  }) async {}
+  }) async {
+    return StoreEntitlementVerification.notSent;
+  }
 }
 
 class _CountingCoach implements CoachProposalLog {

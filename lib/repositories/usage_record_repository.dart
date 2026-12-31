@@ -1,14 +1,110 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:uuid/uuid.dart';
 
-import '../config/subscription_catalog.dart';
 import '../services/subscription_entitlement.dart';
 import '../services/usage_record.dart';
 import 'persistent_event_outbox.dart';
+
+/// `verify-store-transaction` の結果。
+enum StoreVerifyOutcome {
+  /// HTTP は成功した。今加入しているかは [StoreEntitlementVerification.plus]。
+  accepted,
+
+  /// 同じ購入が別のアカウントに付いている。
+  boundToOtherAccount,
+
+  /// 署名が通らなかった、または通信に失敗した。
+  rejected,
+
+  /// 送る署名が無い、または未ログイン。
+  notSent,
+}
+
+/// 署名の結果と、書き込んだあとの加入。`plus` が null の応答は確定ではない。
+class StoreEntitlementVerification {
+  const StoreEntitlementVerification({
+    required this.outcome,
+    this.plus,
+    this.expiresAt,
+  });
+
+  final StoreVerifyOutcome outcome;
+
+  /// サーバが今の加入と返した値。項目が無い古い応答では null。
+  final bool? plus;
+
+  final DateTime? expiresAt;
+
+  static const notSent = StoreEntitlementVerification(
+    outcome: StoreVerifyOutcome.notSent,
+  );
+
+  static const rejected = StoreEntitlementVerification(
+    outcome: StoreVerifyOutcome.rejected,
+  );
+
+  static const boundToOtherAccount = StoreEntitlementVerification(
+    outcome: StoreVerifyOutcome.boundToOtherAccount,
+  );
+}
+
+/// 成功応答を読む。`plus` が無い `{ok:true}` は、加入の確定にしない。
+///
+/// 審査中の build 11 は本文を読まず、`ok: true` のまま成功とする。
+/// `plus` と `expiresAt` は足した項目で、`ok` の意味は変えない。
+StoreEntitlementVerification storeVerificationFromResponse(Object? data) {
+  if (data is! Map) {
+    return const StoreEntitlementVerification(
+      outcome: StoreVerifyOutcome.accepted,
+    );
+  }
+  final plus = data['plus'];
+  if (plus is! bool) {
+    return const StoreEntitlementVerification(
+      outcome: StoreVerifyOutcome.accepted,
+    );
+  }
+  final expiresAt = data['expiresAt'];
+  return StoreEntitlementVerification(
+    outcome: StoreVerifyOutcome.accepted,
+    plus: plus,
+    expiresAt: expiresAt is String ? DateTime.tryParse(expiresAt) : null,
+  );
+}
+
+/// 審査中の build 11 が見る成功。例外が無く、`ok` が false でなければ通す。
+bool build11VerifySucceeded({required bool invokeThrew, Object? data}) {
+  if (invokeThrew) {
+    return false;
+  }
+  if (data is Map && data['ok'] == false) {
+    return false;
+  }
+  return true;
+}
+
+/// FunctionException の本文から `code` を読む。JWS は見ない。
+String? storeVerifyErrorCode(Object? details) {
+  if (details is Map) {
+    final code = details['code'];
+    if (code is String && code.isNotEmpty) {
+      return code;
+    }
+  }
+  if (details is String && details.trim().isNotEmpty) {
+    try {
+      return storeVerifyErrorCode(jsonDecode(details));
+    } catch (_) {
+      return null;
+    }
+  }
+  return null;
+}
 
 /// 用途別の利用記録。失敗しても食事の保存や購入判定は止めない。
 abstract class UsageRecordRepository {
@@ -32,7 +128,10 @@ abstract class UsageRecordRepository {
     String? eventId,
   });
 
-  Future<void> syncPlusEntitlements({
+  /// サーバへ購入を送るか。無い実装は端末の有料表示のままにする。
+  bool get syncsStoreEntitlements => true;
+
+  Future<StoreEntitlementVerification> syncPlusEntitlements({
     required List<SubscriptionEntitlementRecord> confirmed,
     required List<SubscriptionEntitlementRecord> inactive,
     required bool authoritative,
@@ -70,12 +169,17 @@ class NoOpUsageRecordRepository implements UsageRecordRepository {
   }) async {}
 
   @override
-  Future<void> syncPlusEntitlements({
+  bool get syncsStoreEntitlements => false;
+
+  @override
+  Future<StoreEntitlementVerification> syncPlusEntitlements({
     required List<SubscriptionEntitlementRecord> confirmed,
     required List<SubscriptionEntitlementRecord> inactive,
     required bool authoritative,
     DateTime? now,
-  }) async {}
+  }) async {
+    return StoreEntitlementVerification.notSent;
+  }
 
   @override
   Future<void> flushPending() async {}
@@ -90,6 +194,7 @@ class SupabaseUsageRecordRepository implements UsageRecordRepository {
     this.currentUserId,
     this.insertRow,
     this.upsertRow,
+    this.verifyStoreTransactions,
     PersistentEventOutbox? outbox,
   }) : _client = client,
        _clock = clock ?? DateTime.now,
@@ -108,6 +213,10 @@ class SupabaseUsageRecordRepository implements UsageRecordRepository {
   insertRow;
   final Future<void> Function(String table, Map<String, dynamic> row)?
   upsertRow;
+  final Future<StoreEntitlementVerification> Function(
+    List<String> signedTransactions,
+  )?
+  verifyStoreTransactions;
   final PersistentEventOutbox _outbox;
   final Map<String, Timer> _foodTimers = {};
   final Map<String, _PendingSearch> _foodPending = {};
@@ -115,6 +224,9 @@ class SupabaseUsageRecordRepository implements UsageRecordRepository {
   final Map<String, _PendingSearch> _exercisePending = {};
 
   SupabaseClient get _supabase => _client ?? Supabase.instance.client;
+
+  @override
+  bool get syncsStoreEntitlements => true;
 
   String? _userId() {
     final override = currentUserId;
@@ -338,112 +450,47 @@ class SupabaseUsageRecordRepository implements UsageRecordRepository {
   }
 
   @override
-  Future<void> syncPlusEntitlements({
+  Future<StoreEntitlementVerification> syncPlusEntitlements({
     required List<SubscriptionEntitlementRecord> confirmed,
     required List<SubscriptionEntitlementRecord> inactive,
     required bool authoritative,
     DateTime? now,
   }) async {
-    if (confirmed.isEmpty && inactive.isEmpty && !authoritative) {
-      return;
+    final signed = <String>{
+      for (final record in [...confirmed, ...inactive])
+        if (record.signedTransaction != null &&
+            record.signedTransaction!.trim().isNotEmpty)
+          record.signedTransaction!.trim(),
+    };
+    if (signed.isEmpty) {
+      return StoreEntitlementVerification.notSent;
     }
     final userId = _userId();
     if (userId == null || userId.isEmpty) {
-      return;
+      return StoreEntitlementVerification.notSent;
     }
-    final clock = now ?? _clock();
     try {
-      final currentIds = <String>{};
-      for (final record in confirmed) {
-        if (!SubscriptionCatalog.syncsEntitlement(record.productId)) {
-          continue;
-        }
-        if (record.expiresAt == null) {
-          continue;
-        }
-        currentIds.add(record.productId);
-        await _queueEntitlement(
-          userId: userId,
-          productId: record.productId,
-          expiresAt: record.expiresAt,
-          status: statusForEntitlement(
-            expiresAt: record.expiresAt,
-            now: clock,
-            inactive: false,
-          ),
-        );
+      final hook = verifyStoreTransactions;
+      if (hook != null) {
+        return await hook(signed.toList());
       }
-      for (final record in inactive) {
-        if (!SubscriptionCatalog.syncsEntitlement(record.productId)) {
-          continue;
-        }
-        if (currentIds.contains(record.productId)) {
-          continue;
-        }
-        await _queueEntitlement(
-          userId: userId,
-          productId: record.productId,
-          expiresAt: record.expiresAt,
-          status: UsageEntitlementStatus.inactive,
-        );
-      }
-      if (!authoritative) {
-        return;
-      }
-      final rows = await _supabase
-          .from('calonavi_plus_entitlements')
-          .select('product_id')
-          .eq('user_id', userId);
-      for (final row in rows) {
-        final productId = row['product_id'];
-        if (productId is! String || currentIds.contains(productId)) {
-          continue;
-        }
-        await _queueEntitlement(
-          userId: userId,
-          productId: productId,
-          expiresAt: null,
-          status: UsageEntitlementStatus.inactive,
-          statusOnly: true,
-        );
-      }
-    } catch (error, stackTrace) {
-      debugPrint('[AYG] plus entitlement sync failed: $error');
+      final response = await _supabase.functions.invoke(
+        'verify-store-transaction',
+        body: {'signedTransactions': signed.toList()},
+      );
+      return storeVerificationFromResponse(response.data);
+    } on FunctionException catch (error, stackTrace) {
+      debugPrint('[AYG] plus entitlement verify failed: $error');
       debugPrintStack(stackTrace: stackTrace);
-    }
-  }
-
-  Future<void> _queueEntitlement({
-    required String userId,
-    required String productId,
-    required DateTime? expiresAt,
-    required String status,
-    bool statusOnly = false,
-  }) async {
-    final payload = plusEntitlementPayload(
-      userId: userId,
-      productId: productId,
-      expiresAt: expiresAt,
-      status: status,
-    );
-    if (expiresAt == null) {
-      payload.remove('expires_at');
-    }
-    final id = '$userId|$productId';
-    await _outbox.append({
-      'id': id,
-      'kind': statusOnly ? 'entitlement_status' : 'entitlement',
-      'user_id': userId,
-      'payload': payload,
-    });
-    final sent = await _deliverQueued({
-      'id': id,
-      'kind': statusOnly ? 'entitlement_status' : 'entitlement',
-      'user_id': userId,
-      'payload': payload,
-    }, userId);
-    if (sent) {
-      await _removeQueued(id);
+      final code = storeVerifyErrorCode(error.details);
+      if (error.status == 409 || code == 'bound_to_other_user') {
+        return StoreEntitlementVerification.boundToOtherAccount;
+      }
+      return StoreEntitlementVerification.rejected;
+    } catch (error, stackTrace) {
+      debugPrint('[AYG] plus entitlement verify failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      return StoreEntitlementVerification.rejected;
     }
   }
 
@@ -472,13 +519,8 @@ class SupabaseUsageRecordRepository implements UsageRecordRepository {
       );
     }
     if (kind == 'entitlement' || kind == 'entitlement_status') {
-      return _deliver(
-        table: 'calonavi_plus_entitlements',
-        payload: payload,
-        required: const {'user_id', 'product_id', 'status'},
-        upsert: kind == 'entitlement',
-        onConflict: 'user_id,product_id',
-      );
+      // 以前の端末が残した加入の書き込みは捨てる。サーバは署名付き取引だけを書く。
+      return true;
     }
     return false;
   }

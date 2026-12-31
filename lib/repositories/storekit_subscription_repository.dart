@@ -4,6 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:in_app_purchase/in_app_purchase.dart';
 import 'package:in_app_purchase_storekit/in_app_purchase_storekit.dart';
 import 'package:in_app_purchase_storekit/store_kit_2_wrappers.dart';
+import 'package:in_app_purchase_storekit/store_kit_wrappers.dart'
+    show SKProductDiscountPaymentMode, SKRequestMaker, SKSubscriptionPeriodUnit;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config/subscription_catalog.dart';
@@ -35,9 +37,7 @@ class _InAppPurchaseClient implements StorePurchaseClient {
   Future<bool> isAvailable() => _store.isAvailable();
 
   @override
-  Future<ProductDetailsResponse> queryProductDetails(
-    Set<String> identifiers,
-  ) {
+  Future<ProductDetailsResponse> queryProductDetails(Set<String> identifiers) {
     return _store.queryProductDetails(identifiers);
   }
 
@@ -71,11 +71,27 @@ void emitStoreKitPurchaseResult({
   String? errorCode,
 }) {
   Analytics.emit('purchase_result', {
-    'product_id':
-        SubscriptionCatalog.planKeyForProduct(productId) ?? productId,
+    'product_id': SubscriptionCatalog.planKeyForProduct(productId) ?? productId,
     'status': status,
     if (errorCode != null && errorCode.isNotEmpty) 'error_code': errorCode,
   });
+}
+
+/// お試しの期間を日数にする。日・週だけ数える。月や年のお試しは日数が決まらないので出さない。
+int? freeTrialDaysFor({
+  required SKSubscriptionPeriodUnit unit,
+  required int numberOfUnits,
+  required int numberOfPeriods,
+}) {
+  final periods = numberOfPeriods <= 0 ? 1 : numberOfPeriods;
+  if (numberOfUnits <= 0) {
+    return null;
+  }
+  return switch (unit) {
+    SKSubscriptionPeriodUnit.day => numberOfUnits * periods,
+    SKSubscriptionPeriodUnit.week => numberOfUnits * periods * 7,
+    _ => null,
+  };
 }
 
 /// App Store の自動更新サブスクリプション。
@@ -87,24 +103,20 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
     Stream<List<PurchaseDetails>>? purchaseUpdates,
     Future<EntitlementLoad> Function()? loadEntitlements,
     DateTime Function()? clock,
+    Future<Map<String, int>> Function(Set<String> productIds)?
+    loadFreeTrialDays,
     this.developmentPlusPreview = false,
-    this.testPurchaseEnabled = false,
   }) : _store = store,
        _purchaseClient = purchaseClient,
        _preferences = preferences,
        _purchaseUpdates = purchaseUpdates,
        _loadEntitlements = loadEntitlements,
+       _loadFreeTrialDays = loadFreeTrialDays,
        _clock = clock ?? DateTime.now;
 
   static const expiryKey = 'calonavi_plus_expires_at_ms';
   static const legacyPlusKey = 'calonavi_plus_active';
   static const entitlementsKey = 'calonavi_plus_entitlements_v1';
-
-  /// ストアの加入とは別キー。フラグの無いビルドは読まない。
-  static const testPlusKey = 'calonavi_plus_test_override';
-
-  /// テスト加入の期限。本番の期限キーには書かない。
-  static final testPurchaseExpiry = DateTime.utc(2099, 1, 1);
 
   final InAppPurchase? _store;
   final StorePurchaseClient? _purchaseClient;
@@ -113,14 +125,13 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
   static const _purchaseResultTimeout = Duration(minutes: 2);
   final Stream<List<PurchaseDetails>>? _purchaseUpdates;
   final Future<EntitlementLoad> Function()? _loadEntitlements;
+  final Future<Map<String, int>> Function(Set<String> productIds)?
+  _loadFreeTrialDays;
   final DateTime Function() _clock;
 
-  /// 開発用ビルドで、購入せずに有料画面を見る。ストアの購入結果は上書きしない。
-  /// テスト購入フラグがあるときは false にして、購入ボタンと無料化で切り替える。
+  /// debug / profile で、購入せずに有料画面を見る。ストアの購入結果は上書きしない。
+  /// release では false。
   final bool developmentPlusPreview;
-
-  /// 実機テスト用。true のとき購入ボタンは StoreKit を開かず、即時に有料へする。
-  final bool testPurchaseEnabled;
 
   final StreamController<bool> _plusController =
       StreamController<bool>.broadcast();
@@ -134,13 +145,12 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
   StreamSubscription<List<PurchaseDetails>>? _purchaseSubscription;
   Timer? _expiryTimer;
   bool _plus = false;
-  bool _testPlus = false;
-  bool _testOverridePresent = false;
   bool _productsConfirmed = false;
   bool _authoritative = false;
-  bool _suppressAuthoritativeSweep = false;
   String? _applicationUserName;
   String? _originalTransactionId;
+  final Map<String, String> _signedByProduct = {};
+  final Map<String, String> _revocationSigned = {};
   Completer<PurchaseStatus>? _purchaseWaiter;
   String? _purchaseWaitProductId;
 
@@ -163,8 +173,8 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
         SubscriptionEntitlementRecord(
           productId: id,
           expiresAt: _entitlement.expiryByProduct[id],
+          signedTransaction: _signedByProduct[id],
         ),
-    ?_testConfirmed,
   ];
 
   @override
@@ -174,43 +184,31 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
         SubscriptionEntitlementRecord(
           productId: id,
           expiresAt: _lastExpiry[id],
+          signedTransaction: _revocationSigned[id] ?? _signedByProduct[id],
+          revoked: _revocationSigned.containsKey(id),
         ),
-    ?_testInactive,
+    for (final entry in _revocationSigned.entries)
+      if (!_revokedIds.contains(entry.key) &&
+          SubscriptionCatalog.isPlusProduct(entry.key))
+        SubscriptionEntitlementRecord(
+          productId: entry.key,
+          expiresAt: null,
+          signedTransaction: entry.value,
+          revoked: true,
+        ),
   ];
 
-  SubscriptionEntitlementRecord? get _testConfirmed {
-    if (!testPurchaseEnabled || !_testPlus) {
-      return null;
-    }
-    return SubscriptionEntitlementRecord(
-      productId: SubscriptionCatalog.testPurchaseProductId,
-      expiresAt: testPurchaseExpiry,
-    );
-  }
-
-  SubscriptionEntitlementRecord? get _testInactive {
-    if (!testPurchaseEnabled || !_testOverridePresent || _testPlus) {
-      return null;
-    }
-    return const SubscriptionEntitlementRecord(
-      productId: SubscriptionCatalog.testPurchaseProductId,
-      expiresAt: null,
-    );
-  }
-
   @override
-  bool get entitlementAuthoritative =>
-      _suppressAuthoritativeSweep ? false : _authoritative;
+  bool get entitlementAuthoritative => _authoritative;
 
   @override
   Stream<void> get entitlementChanges => _entitlementSignals.stream;
 
   @override
-  bool get testPurchaseToggleEnabled => testPurchaseEnabled;
+  bool get isPlusActive => _plus || developmentPlusPreview;
 
   @override
-  bool get isPlusActive =>
-      _plus || developmentPlusPreview || (testPurchaseEnabled && _testPlus);
+  bool get previewsPaidLocally => developmentPlusPreview;
 
   @override
   Stream<bool> get plusChanges => _plusController.stream;
@@ -245,11 +243,6 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
       _confirmedIds.clear();
     }
     _plus = _entitlement.isActive(_clock());
-    if (testPurchaseEnabled) {
-      final stored = prefs.getBool(testPlusKey);
-      _testOverridePresent = stored != null;
-      _testPlus = stored ?? false;
-    }
     _purchaseSubscription ??= _updates.listen(_onPurchases);
     try {
       await _refreshEntitlement();
@@ -281,9 +274,6 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
 
   @override
   Future<SubscriptionOfferings> loadOfferings() async {
-    if (testPurchaseEnabled) {
-      return SubscriptionOfferings.failed;
-    }
     final store = _purchases ?? _InAppPurchaseClient(InAppPurchase.instance);
     try {
       final available = await store.isAvailable();
@@ -296,18 +286,22 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
       if (response.error != null) {
         return SubscriptionOfferings.failed;
       }
+      final trials = await _freeTrials(response.productDetails);
       return SubscriptionOfferings(
         monthly: _offerFor(
           response.productDetails,
           SubscriptionCatalog.productIdFor(PlusPlan.monthly),
+          trials,
         ),
         halfYear: _offerFor(
           response.productDetails,
           SubscriptionCatalog.productIdFor(PlusPlan.halfYear),
+          trials,
         ),
         yearly: _offerFor(
           response.productDetails,
           SubscriptionCatalog.productIdFor(PlusPlan.yearly),
+          trials,
         ),
         loadFailed: false,
       );
@@ -321,6 +315,39 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
     final store = _purchases ?? _InAppPurchaseClient(InAppPurchase.instance);
     await store.restorePurchases();
     await _refreshEntitlement();
+  }
+
+  @override
+  Future<void> recoverMissingSignedTransactions({
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    if (!_storePlusMissingJws()) {
+      return;
+    }
+    final started = DateTime.now();
+    try {
+      await restore().timeout(timeout);
+    } catch (_) {}
+    while (_storePlusMissingJws() &&
+        DateTime.now().difference(started) < timeout) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+  }
+
+  /// 期限キャッシュや Transaction.all で有料だが、サーバへ送る JWS が無い。
+  bool _storePlusMissingJws() {
+    if (!_plus) {
+      return false;
+    }
+    for (final record in confirmedEntitlements) {
+      if (!SubscriptionCatalog.isPlusProduct(record.productId)) {
+        continue;
+      }
+      if ((record.signedTransaction ?? '').trim().isNotEmpty) {
+        return false;
+      }
+    }
+    return true;
   }
 
   @override
@@ -344,43 +371,7 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
 
   @override
   Future<void> purchasePlan(PlusPlan plan) {
-    if (testPurchaseEnabled) {
-      return _setTestPlus(true);
-    }
     return _buy(SubscriptionCatalog.productIdFor(plan));
-  }
-
-  @override
-  Future<void> clearTestPurchase() async {
-    if (!testPurchaseEnabled || !_testPlus) {
-      return;
-    }
-    await _setTestPlus(false);
-  }
-
-  Future<void> _setTestPlus(bool active) async {
-    _testPlus = active;
-    _testOverridePresent = true;
-    final prefs = await _prefs();
-    await prefs.setBool(testPlusKey, active);
-    _emitPlus();
-    if (_entitlementSignals.isClosed) {
-      return;
-    }
-    // テスト切替では、ストアが空でも本物の加入行を消さない。
-    // 通知は次のマイクロタスクで届くので、フラグはその後に戻す。
-    _suppressAuthoritativeSweep = true;
-    _entitlementSignals.add(null);
-    scheduleMicrotask(() {
-      _suppressAuthoritativeSweep = false;
-    });
-  }
-
-  void _emitPlus() {
-    if (_plusController.isClosed) {
-      return;
-    }
-    _plusController.add(isPlusActive);
   }
 
   Future<void> _buy(String productId) async {
@@ -446,15 +437,16 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
       }
       if (purchase.status == PurchaseStatus.purchased ||
           purchase.status == PurchaseStatus.restored) {
-        final revoked =
-            parseStoreRevocationDate(
-              purchase.verificationData.localVerificationData,
-            ) !=
-            null;
-        _applyRecord(
+        final payload = purchase.verificationData.localVerificationData;
+        final revoked = parseStoreRevocationDate(payload) != null;
+        final upgraded = parseStoreTransactionUpgraded(payload);
+        _applyIncoming(
           SubscriptionEntitlementRecord(
             productId: purchase.productID,
-            expiresAt: revoked ? null : _expiryOf(purchase),
+            expiresAt: _expiryOf(purchase),
+            signedTransaction: purchase.verificationData.serverVerificationData,
+            revoked: revoked,
+            upgraded: upgraded,
           ),
         );
         emitStoreKitPurchaseResult(
@@ -557,7 +549,25 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
     final remembered = {
       for (final id in previous) id: _entitlement.expiryByProduct[id],
     };
-    _entitlement.replaceAll(result.records);
+    final selection = selectEntitlementTransactions(result.records);
+    final activeIds = {for (final record in selection.active) record.productId};
+    _signedByProduct.removeWhere((id, _) => !activeIds.contains(id));
+    _revocationSigned
+      ..clear()
+      ..addEntries(
+        selection.revocations
+            .where(
+              (record) => (record.signedTransaction ?? '').trim().isNotEmpty,
+            )
+            .map(
+              (record) =>
+                  MapEntry(record.productId, record.signedTransaction!.trim()),
+            ),
+      );
+    for (final record in selection.active) {
+      _rememberSigned(record.productId, record.signedTransaction);
+    }
+    _entitlement.replaceAll(selection.active);
     _confirmedIds
       ..clear()
       ..addAll(_entitlement.expiryByProduct.keys);
@@ -574,6 +584,13 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
         _lastExpiry[id] = expiry;
       }
       _revokedIds.add(id);
+    }
+    for (final record in result.records) {
+      if (record.expiresAt == null &&
+          SubscriptionCatalog.isPlusProduct(record.productId) &&
+          !_confirmedIds.contains(record.productId)) {
+        _revokedIds.add(record.productId);
+      }
     }
     _productsConfirmed = true;
     await _persist();
@@ -597,6 +614,54 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
     });
   }
 
+  /// 古い更新が後から来ても、期限も署名も戻さない。
+  /// 返金とアップグレードは、今持っている期限と同じ取引のときだけ無効にする。
+  void _applyIncoming(SubscriptionEntitlementRecord record) {
+    if (!SubscriptionCatalog.isPlusProduct(record.productId)) {
+      return;
+    }
+    final signed = record.signedTransaction?.trim() ?? '';
+    final current = _entitlement.expiryByProduct[record.productId];
+    if (record.revoked || record.upgraded) {
+      if (current != null &&
+          record.expiresAt != null &&
+          !record.expiresAt!.isAtSameMomentAs(current)) {
+        return;
+      }
+      if (signed.isNotEmpty) {
+        _revocationSigned[record.productId] = signed;
+      }
+      _applyRecord(
+        SubscriptionEntitlementRecord(
+          productId: record.productId,
+          expiresAt: null,
+          revoked: true,
+        ),
+      );
+      return;
+    }
+    if (record.expiresAt != null &&
+        current != null &&
+        !record.expiresAt!.isAfter(current)) {
+      // 期限も、すでにある署名も戻さない。署名が空のときだけ補う。
+      if ((_signedByProduct[record.productId] ?? '').isEmpty) {
+        _rememberSigned(record.productId, signed);
+      }
+      return;
+    }
+    _revocationSigned.remove(record.productId);
+    _rememberSigned(record.productId, signed);
+    _applyRecord(record);
+  }
+
+  void _rememberSigned(String productId, String? signedTransaction) {
+    final signed = signedTransaction?.trim() ?? '';
+    if (signed.isEmpty || !SubscriptionCatalog.isPlusProduct(productId)) {
+      return;
+    }
+    _signedByProduct[productId] = signed;
+  }
+
   void _applyRecord(SubscriptionEntitlementRecord record) {
     if (!SubscriptionCatalog.isPlusProduct(record.productId)) {
       return;
@@ -617,13 +682,13 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
     _productsConfirmed = true;
   }
 
-  /// [SK2Transaction.transactions] は Transaction.all。並びは保証されないので
-  /// [SubscriptionEntitlementState.replaceAll] が商品ごとの最新期限を残す。
+  /// [SK2Transaction.transactions] は Transaction.all。並びは保証されない。
+  /// 商品ごとに、今有効な取引（取り消されておらず、isUpgraded でもないもの）だけを送る。
   ///
   /// Transaction.currentEntitlements は in_app_purchase_storekit 0.4.13 では
-  /// restorePurchases の中だけで使われ、結果は購入ストリームへ流れる。
-  /// 読み取り専用の API は無い。課金猶予（期限は過ぎているが currentEntitlements
-  /// に残る）は、ここで判定しない。
+  /// restorePurchases の中だけで使われ、読み取り専用の API は無い。
+  /// ここでは Transaction.all から同じ選び方をする。
+  /// 課金猶予（期限は過ぎているが currentEntitlements に残る）は、ここで判定しない。
   Future<EntitlementLoad> _loadStoreEntitlements() async {
     if (kIsWeb ||
         (defaultTargetPlatform != TargetPlatform.iOS &&
@@ -635,12 +700,17 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
       return EntitlementLoad(
         records: [
           for (final transaction in transactions)
-            if (parseStoreRevocationDate(transaction.jsonRepresentation) ==
-                null)
-              SubscriptionEntitlementRecord(
-                productId: transaction.productId,
-                expiresAt: parseStoreExpiryMillis(transaction.expirationDate),
+            SubscriptionEntitlementRecord(
+              productId: transaction.productId,
+              expiresAt: parseStoreExpiryMillis(transaction.expirationDate),
+              signedTransaction: transaction.receiptData,
+              revoked:
+                  parseStoreRevocationDate(transaction.jsonRepresentation) !=
+                  null,
+              upgraded: parseStoreTransactionUpgraded(
+                transaction.jsonRepresentation,
               ),
+            ),
         ],
         authoritative: true,
       );
@@ -649,9 +719,73 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
     }
   }
 
+  /// 無料のお試しの日数。読めないときは空にして、価格だけの表示に戻す。
+  Future<Map<String, int>> _freeTrials(List<ProductDetails> products) async {
+    final ids = {for (final product in products) product.id};
+    if (ids.isEmpty) {
+      return const {};
+    }
+    try {
+      final loader = _loadFreeTrialDays;
+      if (loader != null) {
+        return await loader(ids);
+      }
+      if (_purchaseClient != null || _purchaseUpdates != null) {
+        // テストの偽ストアでは、実機の StoreKit を呼ばない。
+        return const {};
+      }
+      return await _loadStoreFreeTrialDays(ids);
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  /// in_app_purchase_storekit 0.4.13 の StoreKit 2 商品はお試しオファーを返さない。
+  /// 商品情報（SKProduct.introductoryPrice）から「無料」のお試しだけを読み、
+  /// StoreKit 2 の isEligibleForIntroOffer で使える人だけに出す。
+  /// 無料トライアルは Apple が Apple ID ごとに1回だけ付ける。ここでは2回目を作らない。
+  /// どちらかが失敗したら、その商品は価格だけの表示にする。
+  Future<Map<String, int>> _loadStoreFreeTrialDays(Set<String> ids) async {
+    if (kIsWeb ||
+        (defaultTargetPlatform != TargetPlatform.iOS &&
+            defaultTargetPlatform != TargetPlatform.macOS)) {
+      return const {};
+    }
+    final response = await SKRequestMaker().startProductRequest(ids.toList());
+    final result = <String, int>{};
+    for (final product in response.products) {
+      final intro = product.introductoryPrice;
+      if (intro == null ||
+          intro.paymentMode != SKProductDiscountPaymentMode.freeTrail) {
+        continue;
+      }
+      final days = freeTrialDaysFor(
+        unit: intro.subscriptionPeriod.unit,
+        numberOfUnits: intro.subscriptionPeriod.numberOfUnits,
+        numberOfPeriods: intro.numberOfPeriods,
+      );
+      if (days == null) {
+        continue;
+      }
+      bool eligible;
+      try {
+        eligible = await SK2Product.isIntroductoryOfferEligible(
+          product.productIdentifier,
+        );
+      } catch (_) {
+        eligible = false;
+      }
+      if (eligible) {
+        result[product.productIdentifier] = days;
+      }
+    }
+    return result;
+  }
+
   SubscriptionProductOffer? _offerFor(
     List<ProductDetails> products,
     String productId,
+    Map<String, int> trials,
   ) {
     for (final product in products) {
       if (product.id != productId || product.price.trim().isEmpty) {
@@ -664,6 +798,7 @@ class StoreKitSubscriptionRepository extends SubscriptionRepository {
           storePeriod: _storePeriod(product),
         ),
         localizedPrice: product.price,
+        freeTrialDays: trials[product.id],
       );
     }
     return null;

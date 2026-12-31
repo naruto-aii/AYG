@@ -7,6 +7,7 @@ import 'package:sign_in_with_apple/sign_in_with_apple.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' hide AuthUser;
 import 'package:url_launcher/url_launcher.dart';
 
+import '../config/google_client_id.dart';
 import '../config/supabase_config.dart';
 import '../config/web_auth_config.dart';
 import '../models/display_name.dart';
@@ -14,6 +15,26 @@ import 'account_deletion_rpc.dart';
 import 'apple_refresh_token.dart';
 import 'auth_exceptions.dart';
 import 'authentication_repository.dart';
+
+/// 端末のセッションを先に消す。Google のサインアウトが失敗しても、待っても、戻さない。
+///
+/// Google を先に待つと、その失敗で Supabase のサインアウトまで届かない。
+Future<void> signOutLocalSessionThenGoogle({
+  required Future<void> Function() supabaseSignOut,
+  Future<void> Function()? googleSignOut,
+  Duration googleTimeout = const Duration(seconds: 1),
+}) async {
+  try {
+    await supabaseSignOut();
+  } catch (_) {}
+  final google = googleSignOut;
+  if (google == null) {
+    return;
+  }
+  try {
+    await google().timeout(googleTimeout);
+  } catch (_) {}
+}
 
 /// Supabase Auth + Google Sign-In 実装。
 class SupabaseAuthenticationRepository extends AuthenticationRepository {
@@ -25,9 +46,10 @@ class SupabaseAuthenticationRepository extends AuthenticationRepository {
            ? null
            : googleSignIn ??
                  GoogleSignIn(
-                   clientId: SupabaseConfig.googleIosClientId.isEmpty
-                       ? null
-                       : SupabaseConfig.googleIosClientId,
+                   clientId:
+                       GoogleClientId.isValid(SupabaseConfig.googleIosClientId)
+                       ? SupabaseConfig.googleIosClientId
+                       : null,
                    serverClientId: SupabaseConfig.googleWebClientId.isEmpty
                        ? null
                        : SupabaseConfig.googleWebClientId,
@@ -59,11 +81,36 @@ class SupabaseAuthenticationRepository extends AuthenticationRepository {
 
     try {
       await _client.auth.refreshSession();
-    } catch (_) {
+    } catch (error) {
+      if (!shouldSignOutAfterRefreshFailure(error)) {
+        // 電波が無いだけならログインを保つ。端末の記録はそのまま使え、
+        // 電波が戻れば supabase_flutter が自動でトークンを更新する。
+        return;
+      }
       try {
         await _client.auth.signOut();
       } catch (_) {}
     }
+  }
+
+  /// 起動時のトークン更新に失敗したとき、ログアウトさせるかを決める。
+  ///
+  /// サーバーがトークンを拒んだ（失効・取り消し・ユーザー削除）ときだけ
+  /// ログアウトする。通信エラーや 5xx でログアウトすると、圏外で起動した
+  /// だけで同意画面とログインからやり直しになる。
+  @visibleForTesting
+  static bool shouldSignOutAfterRefreshFailure(Object error) {
+    if (error is AuthRetryableFetchException) {
+      return false;
+    }
+    if (error is AuthException) {
+      final status = int.tryParse(error.statusCode ?? '');
+      if (status == null) {
+        return false;
+      }
+      return status >= 400 && status < 500 && status != 408 && status != 429;
+    }
+    return false;
   }
 
   @override
@@ -89,6 +136,18 @@ class SupabaseAuthenticationRepository extends AuthenticationRepository {
     final googleSignIn = _googleSignIn;
     if (googleSignIn == null) {
       throw GoogleSignInFailedException('Google Sign-In is not available.');
+    }
+
+    // iOS の SDK は設定が壊れているとエラーを返さずアプリごと落ちる。
+    // 呼ぶ前に確かめて、失敗表示で止める。
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      final problem = GoogleClientId.iosProblem(
+        iosClientId: SupabaseConfig.googleIosClientId,
+        webClientId: SupabaseConfig.googleWebClientId,
+      );
+      if (problem != null) {
+        throw GoogleSignInFailedException(problem);
+      }
     }
 
     final googleUser = await googleSignIn.signIn();
@@ -225,8 +284,10 @@ class SupabaseAuthenticationRepository extends AuthenticationRepository {
   @override
   Future<void> logout() async {
     _sessionSuggestedName = null;
-    await _googleSignIn?.signOut();
-    await _client.auth.signOut();
+    await signOutLocalSessionThenGoogle(
+      supabaseSignOut: () => _client.auth.signOut(scope: SignOutScope.local),
+      googleSignOut: _googleSignIn == null ? null : () => _googleSignIn.signOut(),
+    );
   }
 
   @override

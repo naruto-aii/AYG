@@ -1,6 +1,87 @@
 # ロールバック
 
-新しいものほど上に書く。本番への適用は手動。このエージェントは本番 DB に接続しない。
+新しいものほど上に書く。本番への適用は手動。
+
+## 20261013100000 ai sending enabled
+
+本番には適用していない。`ai_data_consents.ai_sending_enabled` を消し、同意時刻を再び更新のたびに付け直す。同意の行と食事の行は消えない。
+
+`supabase/rollback/20261013100000_ai_sending_enabled_down.sql`
+
+## 20261010220000 stop unverified transaction binding
+
+本番には適用していない。`entitlement_observed` が `store_original_transactions` を書かなくなる。加入の行が無い対応は消える。検証済みの加入と、その対応は残る。戻すと自己申告で対応表を再び書く。消した行は戻らない。
+
+`supabase/rollback/20261010220000_stop_unverified_transaction_binding_down.sql`
+
+## 20261010213000 ai data consent auth user
+
+本番には適用していない。同意の `user_id` を `public.users` に戻す。`public.users` が無い同意行は消える。食事の行は消えない。戻すと、新規アカウントは再び同意を保存できない。
+
+`supabase/rollback/20261010213000_ai_data_consent_auth_user_down.sql`
+
+## 20261010143000 と 20261010045607（禁止語）の戻し順
+
+本番には適用していない。食品の行は消えない。両方適用したあとに全部戻すときは、この順だけ。
+
+1. `supabase/rollback/20261010143000_order_banned_public_food_trigger_down.sql`
+2. `supabase/rollback/20261010045607_reject_banned_public_food_text_down.sql`
+
+1 はトリガー名を戻し、禁止語の関数は残す。2 はトリガーと schema `moderation` の関数を消す。2 を先に流すと関数が先に消え、1 がトリガーを作れずに失敗する。1 だけ流すと、禁止語の判定は残る。
+
+## 20261010143000 order banned public food trigger
+
+本番には適用していない。禁止語のトリガーを、読みの生成のあとへ移す。食品の行は消えない。
+
+`supabase/rollback/20261010143000_order_banned_public_food_trigger_down.sql`
+
+## 20261010045607 reject banned public food text
+
+本番には適用していない。公開・限定公開の食品の禁止語トリガーと、schema `moderation` の関数を消す。食品の行は消えない。`20261010143000` を適用しているときは、その down のあとで流す。
+
+`supabase/rollback/20261010045607_reject_banned_public_food_text_down.sql`
+
+## 20261008210000 ai data consent
+
+本番には適用していない。AI機能の同意の表と、退会時にその行を消す処理を消す。食事の行は消えない。
+
+`supabase/rollback/20261008210000_ai_data_consent_down.sql`
+
+## 20261008200000 entitlements server only
+
+本番には適用していない。アプリから `calonavi_plus_entitlements` への INSERT と UPDATE を止め、SELECT だけを残す。戻すと、利用者が自分の加入行を再び書ける。関数 `verify-store-transaction` を出していれば、先にその関数を消す。
+
+`supabase/rollback/20261008200000_entitlements_server_only_down.sql`
+
+## 20261008190000 ai food result collections
+
+本番には適用していない。AIが返した食品の収集表、保存結果を書く関数、退会時の削除、KPI 用ビューを消す。推定キャッシュは利用者ごとの主キーをやめ、検索語だけの主キーに戻す。その行は消す。食事の行と食品データベースは消えない。`20261008160000` のロールバックより先に流す。
+
+`supabase/rollback/20261008190000_ai_food_result_collections_down.sql`
+
+## 20261008180000 ai feature uses
+
+本番には適用していない。自炊コーチの利用記録と推定キャッシュを消す。食事の行は消えない。関数 `cook-coach` を出していれば、先にその関数を消す。`20261008190000` を適用しているときは、そのロールバックを先に流す。
+
+`supabase/rollback/20261008180000_ai_feature_uses_down.sql`
+
+## 20261008160000 ai food lookup
+
+本番には適用していない。AIで探すの利用記録、退会時の削除、KPI 用ビュー、推定キャッシュ、案内の `ai_food_lookup` を戻す。食事の行と食品データベースは消えない。関数 `lookup-food-text` を出していれば、先にその関数を消す。写真で登録のロールバックより先に流す。
+
+`supabase/rollback/20261008160000_ai_food_lookup_down.sql`
+
+## 20261008140000 meal photo analyses
+
+本番には適用していない。写真で登録の利用記録、退会時の削除、KPI 用ビュー、案内の `photo_meal` を戻す。食事の行は消えない。関数 `analyze-meal-photo` を出していれば、先にその関数を消す。
+
+`supabase/rollback/20261008140000_meal_photo_analyses_down.sql`
+
+## 20261008003832 search public foods voice
+
+本番には version `20261008003832` で適用済み（2026-10-08 09:38 JST）。Siri 用の公開食品検索 `search_public_foods_voice` を足しただけで、既存の関数・表・行は変えていない。戻すとその関数が消え、Siri は公開食品を引けなくなる（公式の成分表と自分の食品は引ける）。アプリ側を戻さない場合、Siri の公開食品検索は失敗扱いになる。
+
+`supabase/rollback/20261008003832_search_public_foods_voice_down.sql`
 
 ## 20261007112725 kpi excluded users
 
@@ -98,7 +179,7 @@
 
 ## 20261004150000 coach proposal logs
 
-パーソナルコーチ (β) が出した提案の記録だけを戻す。食事、運動、公式食品、お知らせ、候補食品は消さない。2回実行しても失敗しない。
+パーソナルコーチが出した提案の記録だけを戻す。食事、運動、公式食品、お知らせ、候補食品は消さない。2回実行しても失敗しない。
 
 `supabase/rollback/20261004150000_coach_proposal_logs_down.sql`
 
@@ -128,7 +209,7 @@
 
 ## 20261004120000 coach food candidates
 
-パーソナルコーチ (β) の候補表だけを戻す。official_foods の数値、食事、運動、体重は消さない。2回実行しても失敗しない。
+パーソナルコーチの候補表だけを戻す。official_foods の数値、食事、運動、体重は消さない。2回実行しても失敗しない。
 
 `supabase/rollback/20261004120000_coach_food_candidates_down.sql`
 

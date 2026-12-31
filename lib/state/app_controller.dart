@@ -2,14 +2,14 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
-import 'package:supabase_flutter/supabase_flutter.dart' hide AuthUser;
 import 'package:uuid/uuid.dart';
 
 import '../config/subscription_catalog.dart';
 import '../constants/app_strings.dart';
+import '../services/ai_data_consent.dart';
+import '../services/server_plus_store.dart';
 import '../services/analytics/analytics.dart';
 import '../services/analytics/catalog_actions.dart';
-import '../repositories/storekit_subscription_repository.dart';
 import '../models/alcohol_entry.dart';
 import '../models/app_settings.dart';
 import '../models/activity_level.dart';
@@ -94,6 +94,7 @@ import '../services/meal_template_apply_service.dart';
 import '../services/meal_template_dependency_service.dart';
 import '../services/meal_template_totals_service.dart';
 import '../services/nutrition_engine.dart';
+import '../services/plus_gate_retry.dart';
 import '../services/official_food_provenance.dart';
 import '../services/public_food_search_service.dart';
 import '../services/public_food_similar_service.dart';
@@ -108,6 +109,7 @@ import '../services/source_food_edit_policy.dart';
 import '../utils/food_name_normalizer.dart';
 import '../utils/food_search_normalizer.dart';
 import '../utils/id_generator.dart';
+import '../utils/user_error_message.dart';
 
 class AppController extends ChangeNotifier {
   AppController({
@@ -138,7 +140,11 @@ class AppController extends ChangeNotifier {
     PlusFunnelRepository? plusFunnelRepository,
     ReviewPromptStore? reviewPromptStore,
     PendingRecordStore? pendingRecords,
-  }) : _nutritionEngine = nutritionEngine ?? NutritionEngine(),
+    Future<bool> Function(String userId)? termsAgreedFor,
+    ServerPlusStore? serverPlusStore,
+  }) : _termsAgreedFor =
+           termsAgreedFor ?? AiDataConsent.currentAgreementForUser,
+       _nutritionEngine = nutritionEngine ?? NutritionEngine(),
        _healthRepository = healthRepository,
        _authenticationRepository = authenticationRepository,
        _dataSyncRepository = dataSyncRepository,
@@ -166,6 +172,7 @@ class AppController extends ChangeNotifier {
        _plusFunnelRepository = plusFunnelRepository,
        _reviewPromptStore = reviewPromptStore ?? const NoOpReviewPromptStore(),
        _pendingRecords = pendingRecords ?? PendingRecordStore(),
+       _serverPlusStore = serverPlusStore ?? ServerPlusStore.memory(),
        _savedFoodSearchService = const SavedFoodSearchService(),
        _savedFoodDuplicateService = const SavedFoodDuplicateService(),
        _savedFoodEntryBuilder = const SavedFoodEntryBuilder(),
@@ -175,7 +182,9 @@ class AppController extends ChangeNotifier {
        _mealTemplateTotalsService = const MealTemplateTotalsService(),
        _mealTemplateDependencyService = const MealTemplateDependencyService(),
        _mealTemplateApplyService = const MealTemplateApplyService(),
-       _searchSuggestionService = const SearchSuggestionService();
+       _searchSuggestionService = const SearchSuggestionService() {
+    PlusGateRetry.bind(_syncPlusForAiRetry);
+  }
 
   final NutritionEngine _nutritionEngine;
   final HealthRepository? _healthRepository;
@@ -218,10 +227,31 @@ class AppController extends ChangeNotifier {
   StreamSubscription<bool>? _plusSubscription;
   StreamSubscription<void>? _entitlementSyncSubscription;
 
+  /// このアカウントで、サーバが今加入していると確認した。
+  bool _serverPlusForAccount = false;
+
+  /// 同じ購入が別のアカウントに付いている。端末の StoreKit が有料でも使わせない。
+  bool _serverPlusBlocked = false;
+
+  /// サーバが確認した期限。過ぎていれば開かない。
+  DateTime? _serverPlusExpiresAt;
+
+  /// メモリに読んだユーザー。別のユーザーの保存は使わない。
+  String? _serverPlusLoadedFor;
+
+  /// アプリは端末の保存を渡す。渡さないときは、プラグインを開かずメモリだけにする。
+  final ServerPlusStore _serverPlusStore;
+
   SubscriptionRepository get subscriptionRepository => _subscriptionRepository;
   bool _firstMealGuideSeen = false;
   bool _offerFirstMealGuide = false;
   DateTime? _onboardingOpenedAt;
+
+  /// 審査ビルドでは「はじめる」が遠隔保存のあいだも押せた。
+  /// 完了イベントは保存の前に送り、約1秒後の再入でもう一度出ていた。
+  /// フラグは await より前に立て、同じ起動中は送らない。
+  bool _onboardingEventsSent = false;
+  bool _onboardingGuideOffered = false;
   String? _currentTab;
   String? _linkedFoodSearchId;
   final Map<String, String> _foodSearchIds = {};
@@ -278,6 +308,43 @@ class AppController extends ChangeNotifier {
   StreamSubscription<AuthUser?>? _authSubscription;
   bool _hasInitialSyncCompleted = false;
   bool _isSyncInProgress = false;
+
+  /// いま画面を担当している同期の世代。再試行で進んだら、古い側はフラグを消さない。
+  int? _runningEpoch;
+
+  final Future<bool> Function(String userId) _termsAgreedFor;
+
+  /// 再試行とログアウトで進む。遅れた取得は、この番号と一致しないとき手元へ書かない。
+  int _syncEpoch = 0;
+  bool _termsAgreementRequired = false;
+  bool _termsCheckPending = false;
+  String? _termsSatisfiedUserId;
+  int _termsCheck = 0;
+
+  /// サインイン済みで、今の版への同意がまだのとき true。
+  /// 同意済みのアカウントでは false のままにし、画面を繰り返さない。
+  bool get requiresTermsAgreement => _termsAgreementRequired;
+
+  /// サーバの同意を確認しているあいだ。確認が終わるまでアプリ本体は出さない。
+  bool get termsCheckPending => _termsCheckPending;
+
+  /// 同意が済んだ今のアカウントのときだけ、ウィジェットと Siri の待ち行列を取り込む。
+  ///
+  /// 同意の前に取り込むと、待ち行列を消したあと手元の記録になる。別アカウントの
+  /// 未送信と混ざり、次の同期で違う人の食事になる。待ち行列には残し、同意のあとに取り込む。
+  bool get mayImportNativeMealQueues {
+    final userId = _authenticationRepository?.currentUser?.id;
+    if (userId == null || userId.isEmpty) {
+      return false;
+    }
+    return _termsKnownFor(userId);
+  }
+
+  bool _termsKnownFor(String userId) {
+    final known = _termsSatisfiedUserId;
+    return known != null && known.toLowerCase() == userId.toLowerCase();
+  }
+
   bool _lastSyncFailed = false;
   bool _hasUnsentRecords = false;
   bool _isInitializing = false;
@@ -407,11 +474,11 @@ class AppController extends ChangeNotifier {
     _isInitializing = true;
     notifyListeners();
     _listenForPaidEntitlement();
-    await _applyPaidEntitlement();
     _firstMealGuideSeen = await _firstMealGuideStore?.isSeen() ?? false;
 
     final authRepository = _authenticationRepository;
     if (authRepository == null) {
+      await _applyPaidEntitlement();
       await loadPersistedState();
       _isInitializing = false;
       notifyListeners();
@@ -423,6 +490,10 @@ class AppController extends ChangeNotifier {
     } catch (_) {
       // セッション復元失敗時は未ログインとして続行する。
     }
+
+    // ユーザーが分かるまで旗を false に戻さない。保存した加入を先に読む。
+    await _loadServerPlusForCurrentUser();
+    await _applyPaidEntitlement();
 
     _authSubscription ??= authRepository.authStateChanges.listen((user) {
       unawaited(_handleAuthStateChanged(user));
@@ -441,9 +512,17 @@ class AppController extends ChangeNotifier {
   Future<void> _handleAuthStateChanged(AuthUser? user) async {
     if (user == null) {
       _resetSyncState();
+      _clearServerPlus();
+      unawaited(setLockScreenMealPaid(false));
       _clearInMemoryState();
+      await AiDataConsent.clearLocalSending();
       notifyListeners();
       return;
+    }
+
+    if (!_termsKnownFor(user.id)) {
+      _termsCheckPending = true;
+      notifyListeners();
     }
 
     if (!_isSyncInProgress) {
@@ -453,149 +532,325 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> retryAuthenticatedSync() async {
-    if (_isSyncInProgress) {
-      return;
-    }
-    await handleAuthenticatedSession(force: true);
+    await handleAuthenticatedSession(force: true, replaceInFlight: true);
   }
 
-  Future<void> handleAuthenticatedSession({bool force = false}) async {
+  Future<void> handleAuthenticatedSession({
+    bool force = false,
+    bool replaceInFlight = false,
+  }) async {
     final authUser = _authenticationRepository?.currentUser;
+    if (authUser != null) {
+      // ログインとアカウント切替で、この人の「AIへの送信」を読み直す。
+      // 失敗しても、同意と同期は続ける。
+      await AiDataConsent.refreshSendingForCurrentUser();
+      // 同意はアカウントごと。ログインボタンでは記録しない。
+      // 今の版の行がサーバに無いあいだは、同期も AI も始めない。
+      final known = _termsKnownFor(authUser.id);
+      if (!known && !_termsCheckPending) {
+        _termsCheckPending = true;
+        notifyListeners();
+      }
+      final check = ++_termsCheck;
+      var agreed = known;
+      if (!known) {
+        try {
+          agreed = await _termsAgreedFor(authUser.id);
+        } catch (_) {
+          agreed = false;
+        }
+      }
+      if (check != _termsCheck) {
+        return;
+      }
+      _termsCheckPending = false;
+      if (!agreed) {
+        _termsSatisfiedUserId = null;
+        if (!_termsAgreementRequired) {
+          _termsAgreementRequired = true;
+        }
+        notifyListeners();
+        return;
+      }
+      _termsSatisfiedUserId = authUser.id;
+      _termsAgreementRequired = false;
+    }
     final dataSyncRepository = _dataSyncRepository;
     if (authUser == null || dataSyncRepository == null) {
+      notifyListeners();
       return;
     }
     final userId = authUser.id.toLowerCase();
     await Analytics.service?.setCurrentUser(userId);
     _subscriptionRepository.bindStoreAccountToken(userId);
 
-    if (_isSyncInProgress) {
+    if (_isSyncInProgress && !replaceInFlight) {
       return;
     }
 
+    // 初回が終わるまでは、読み込みのまま操作できないのが元の不具合。
+    // 時刻で失敗にはしない。遅いだけの同期は、そのまま成功として書く。
+    // 再試行とログアウトだけが世代を進め、遅れた書き込みを止める。
+    final blocking = !_hasInitialSyncCompleted;
     _isSyncInProgress = true;
-    _lastSyncFailed = false;
-    _syncFailure = null;
+    if (blocking) {
+      _lastSyncFailed = false;
+      _syncFailure = null;
+    }
+    final epoch = ++_syncEpoch;
+    _runningEpoch = epoch;
+    final sessionUserId = authUser.id;
+    bool mayWrite() => _pushStillOwned(epoch, sessionUserId);
+    await _loadServerPlusForCurrentUser();
+    if (mayWrite()) {
+      await _applyPaidEntitlement();
+    }
     notifyListeners();
 
     try {
-      final lastUserId = await _localSessionStore?.loadLastUserId();
-      final switching =
-          lastUserId != null &&
-          lastUserId.toLowerCase() != authUser.id.toLowerCase();
-      if (switching) {
-        final delivered = await _pushBeforeWipe(dataSyncRepository, lastUserId);
-        if (!delivered) {
-          _blockSession(
-            '前のアカウントの未送信の記録を送れなかったため、アカウントの切り替えを中止しました。通信できるときに再度開いてください。',
-          );
-          return;
-        }
-        final pendingCount = await _pendingRecords.count();
-        _usage('local_data_cleared', {
-          'reason': 'user_switch',
-          'pending_records_count': pendingCount,
-        });
-        await _pendingRecords.clear();
-        await _localUserDataClearer?.clearAll();
-      }
-
-      await dataSyncRepository.ensureUserProfile(
-        userId: authUser.id,
-        email: authUser.email,
+      await _pullAuthenticatedSession(
+        authUser: authUser,
+        dataSyncRepository: dataSyncRepository,
+        force: force,
+        epoch: epoch,
+        mayWrite: mayWrite,
       );
-
-      if (force || switching || !_hasInitialSyncCompleted) {
-        await _migrateLocalOwnerData(toUserId: authUser.id);
-        final failed = await _pushUnsentBeforePull(
-          dataSyncRepository,
-          authUser.id,
-        );
-        await dataSyncRepository.pullRemoteToLocal(
-          authUser.id,
-          skipTables: failed,
-        );
-        _hasInitialSyncCompleted = true;
-        await _localSessionStore?.saveLastUserId(authUser.id);
-      }
-
-      await runSyncStep(
-        step: SyncStep.applyRemoteData,
-        repository: 'AppController',
-        tableName: 'local_cache',
-        operation: 'load',
-        action: () => loadPersistedState(),
-      );
-      await syncLockScreenMeals();
-      await syncSiriVoiceLogs();
-      await _syncPlusEntitlement();
-      _lastSyncFailed = false;
-      _syncFailure = null;
     } on SyncStepException catch (error) {
-      _lastSyncFailed = true;
-      _hasInitialSyncCompleted = false;
-      _syncFailure = error.failure;
-      _hasUnsentRecords = true;
-      _clearInMemoryState();
+      _failBlockingSession(epoch, error.failure);
     } catch (error, stackTrace) {
-      _lastSyncFailed = true;
-      _hasInitialSyncCompleted = false;
-      _syncFailure = SyncFailure.from(
+      final failure = SyncFailure.from(
         step: SyncStep.applyRemoteData,
         error: error,
         repository: 'AppController',
         tableName: 'local_cache',
         operation: 'sync',
       )..logDebug();
-      _hasUnsentRecords = true;
-      _clearInMemoryState();
-      if (kDebugMode) {
+      _failBlockingSession(epoch, failure);
+      if (kDebugMode && epoch == _syncEpoch) {
         debugPrint('[AYG] handleAuthenticatedSession failed: $error');
         debugPrintStack(stackTrace: stackTrace);
       }
     } finally {
-      _isSyncInProgress = false;
-      await _flushBehaviorQueues();
-      notifyListeners();
+      if (_runningEpoch == epoch) {
+        _isSyncInProgress = false;
+        _runningEpoch = null;
+        // 利用記録の再送は、ログアウトと同じく画面を待たせない。
+        notifyListeners();
+        _forget(_usageRecordRepository?.flushPending());
+        _forget(_plusFunnelRepository?.flushPending());
+        _forget(_coachProposalLog.flushPending());
+      }
     }
   }
 
-  /// 未送信を送れたとき true。送れないときは消さずに false。
-  Future<bool> logout({bool force = false}) async {
-    _usage('logout', {'forced': force});
-    if (_isSyncInProgress && !force) {
-      sessionBlockMessage = '同期中です。しばらくしてから再度ログアウトしてください。';
+  /// 初回が終わっていない失敗だけ、再試行画面にする。
+  ///
+  /// 世代が違う呼び出しと、初回後のトークン更新は、利用中の画面を消さない。
+  void _failBlockingSession(int epoch, SyncFailure failure) {
+    if (epoch != _syncEpoch || _hasInitialSyncCompleted) {
+      return;
+    }
+    _lastSyncFailed = true;
+    _hasInitialSyncCompleted = false;
+    _syncFailure = failure;
+    _hasUnsentRecords = true;
+    _clearInMemoryState();
+  }
+
+  /// 同意しない。ログインへ戻し、食事などの記録は消さないし、送らない。
+  ///
+  /// 通常の [logout] は、今のアカウントの未送信を送ってからその人の手元を消す。
+  /// 同意の前はまだ送っていない。ここでも送らないし、消さない。
+  Future<bool> declineTermsAgreement() async {
+    _termsCheck += 1;
+    await _bestEffort(_authenticationRepository?.logout(), _signOutBudget);
+    if (_authenticationRepository?.isAuthenticated ?? false) {
       notifyListeners();
       return false;
     }
+    _resetSyncState();
+    _clearInMemoryState();
+    await AiDataConsent.clearLocalSending();
+    sessionBlockMessage = null;
+    notifyListeners();
+    return true;
+  }
+
+  /// 同意のあとの同期。世代が一致する呼び出しだけ、結果を画面と手元へ反映する。
+  Future<void> _pullAuthenticatedSession({
+    required AuthUser authUser,
+    required DataSyncRepository dataSyncRepository,
+    required bool force,
+    required int epoch,
+    required bool Function() mayWrite,
+  }) async {
+    if (!_stillCurrent(epoch)) {
+      return;
+    }
+    final lastUserId = await _localSessionStore?.loadLastUserId();
+    if (!_stillCurrent(epoch)) {
+      return;
+    }
+    final switched = _isDifferentUser(lastUserId, authUser.id);
+    if (switched) {
+      await _discardPreviousUserData();
+      if (!_stillCurrent(epoch)) {
+        return;
+      }
+      // 前の人の手元を消したあと、今の人の送信設定を入れ直す。
+      await AiDataConsent.refreshSendingForCurrentUser();
+      await _loadServerPlusForCurrentUser();
+      if (mayWrite()) {
+        await _applyPaidEntitlement();
+      }
+      // 別の人に入れ替わるあいだは、前の人の画面のままにしない。
+      _hasInitialSyncCompleted = false;
+      notifyListeners();
+    }
+    if (!_stillCurrent(epoch)) {
+      return;
+    }
+
+    await dataSyncRepository.ensureUserProfile(
+      userId: authUser.id,
+      email: authUser.email,
+    );
+    if (!_stillCurrent(epoch)) {
+      return;
+    }
+
+    if (force || switched || !_hasInitialSyncCompleted) {
+      await _migrateLocalOwnerData(toUserId: authUser.id);
+      if (!_stillCurrent(epoch)) {
+        return;
+      }
+      final failed = await _pushUnsentBeforePull(
+        dataSyncRepository,
+        authUser.id,
+        mayWrite: mayWrite,
+      );
+      if (!_stillCurrent(epoch)) {
+        return;
+      }
+      await dataSyncRepository.pullRemoteToLocal(
+        authUser.id,
+        skipTables: failed,
+        mayWrite: mayWrite,
+      );
+      if (!_stillCurrent(epoch)) {
+        return;
+      }
+      _hasInitialSyncCompleted = true;
+      await _localSessionStore?.saveLastUserId(authUser.id);
+    }
+    if (!_stillCurrent(epoch)) {
+      return;
+    }
+
+    await runSyncStep(
+      step: SyncStep.applyRemoteData,
+      repository: 'AppController',
+      tableName: 'local_cache',
+      operation: 'load',
+      action: () => loadPersistedState(),
+    );
+    if (!_stillCurrent(epoch)) {
+      return;
+    }
+    await syncLockScreenMeals();
+    await syncSiriVoiceLogs();
+    await syncPlusEntitlementToServer();
+    if (!_stillCurrent(epoch)) {
+      return;
+    }
+    _lastSyncFailed = false;
+    _syncFailure = null;
+  }
+
+  /// この同期の世代が、今の世代と一致するか。
+  ///
+  /// 1つだけ進んだときに限らない。再試行を重ねたあとも、ログアウトのあとも捨てる。
+  /// 一致しないときにメモリを消すと、次の世代の画面まで消える。
+  bool _stillCurrent(int epoch) => epoch == _syncEpoch;
+
+  /// 送信を始めた人と、いまログインしている人が同じか。
+  bool _accountStill(String userId) {
+    final current = _authenticationRepository?.currentUser?.id;
+    if (current == null || current.isEmpty || userId.isEmpty) {
+      return false;
+    }
+    return current.toLowerCase() == userId.toLowerCase();
+  }
+
+  /// 読み取った行の持ち主と、送信に使う ID が同じときだけ true。
+  bool _pushStillOwned(int epoch, String userId) =>
+      epoch == _syncEpoch && _accountStill(userId);
+
+  /// 世代が変わって送信を捨てたあと、同じ人がまだいるなら送り直す。
+  void _resumeUnsent(String userId) {
+    if (!_accountStill(userId) ||
+        !_hasInitialSyncCompleted ||
+        _lastSyncFailed) {
+      return;
+    }
+    _hasUnsentRecords = true;
+    _scheduleRemoteSync();
+  }
+
+  /// 未送信の食事・運動を送る上限。超えればログアウトを止め、手元は残す。
+  static const _unsentLogoutBudget = Duration(seconds: 3);
+
+  /// サインアウトの上限。Supabase のローカルを先に切り、ここを超えたら画面は戻す。
+  static const _signOutBudget = Duration(seconds: 2);
+
+  /// 未送信を送れたとき true。送れないときは消さずに false。
+  ///
+  /// スタート画面へ戻るまでの最悪は、未送信の3秒とサインアウトの2秒で5秒。
+  /// 解析などの送信は待たない。
+  /// 手元が前のアカウントのままなら送らず消す。ログアウトは止めない。
+  Future<bool> logout({bool force = false}) async {
+    _usage('logout', {'forced': force});
     final userId = _authenticationRepository?.currentUser?.id;
     final dataSyncRepository = _dataSyncRepository;
-    if (!force && userId != null && dataSyncRepository != null) {
-      final delivered = await _pushBeforeWipe(dataSyncRepository, userId);
+    final lastUserId = await _localSessionStore?.loadLastUserId();
+    final foreign = _isDifferentUser(lastUserId, userId);
+    if (!foreign && !force && userId != null && dataSyncRepository != null) {
+      var delivered = false;
+      try {
+        delivered = await _pushBeforeWipe(
+          dataSyncRepository,
+          userId,
+        ).timeout(_unsentLogoutBudget);
+      } catch (_) {
+        delivered = false;
+      }
       if (!delivered) {
         _blockSession('未送信の記録を送れなかったため、ログアウトを中止しました。通信できるときに再度お試しください。');
         return false;
       }
     }
-    await Analytics.service?.flush();
-    await _usageRecordRepository?.flushPending();
-    await _plusFunnelRepository?.flushPending();
-    await _coachProposalLog.flushPending();
-    _resetSyncState();
-    _clearInMemoryState();
-    final pendingCount = await _pendingRecords.count();
-    _usage('local_data_cleared', {
-      'reason': 'logout',
-      'pending_records_count': pendingCount,
-    });
-    await _pendingRecords.clear();
-    await _localUserDataClearer?.clearAll();
-    await _localSessionStore?.clearLastUserId();
-    await _authenticationRepository?.logout();
-    await Analytics.service?.setCurrentUser(null);
-    sessionBlockMessage = null;
-    notifyListeners();
-    return true;
+    return _finishLogout();
+  }
+
+  /// 通信が止まっても、ログアウトの後始末は続ける。
+  Future<void> _bestEffort(Future<void>? pending, Duration limit) async {
+    if (pending == null) {
+      return;
+    }
+    try {
+      await pending.timeout(limit);
+    } catch (_) {}
+  }
+
+  /// 解析などの送信。失敗しても、終わらなくても、ログアウトは待たない。
+  ///
+  /// `flush` は `Future<FlushReport>`。`catchError` の戻りが型と違うと、
+  /// 失敗したあとに未処理のエラーになる。
+  void _forget(Future<void>? pending) {
+    if (pending == null) {
+      return;
+    }
+    unawaited(pending.then<void>((_) {}, onError: (Object _, StackTrace _) {}));
   }
 
   String? sessionBlockMessage;
@@ -616,15 +871,91 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<bool> _finishLogout() async {
+    // 消すより前に世代を進める。遅れた取得は、このあと手元へ書き戻せない。
+    _syncEpoch++;
+    _runningEpoch = null;
+    _clearServerPlus();
+    unawaited(setLockScreenMealPaid(false));
+    _forget(Analytics.service?.flush(budget: const Duration(seconds: 2)));
+    _forget(_usageRecordRepository?.flushPending());
+    _forget(_plusFunnelRepository?.flushPending());
+    _forget(_coachProposalLog.flushPending());
+    try {
+      _resetSyncState();
+      _clearInMemoryState();
+      await AiDataConsent.clearLocalSending();
+      final pendingCount = await _pendingRecords.count();
+      _usage('local_data_cleared', {
+        'reason': 'logout',
+        'pending_records_count': pendingCount,
+      });
+      await _pendingRecords.clear();
+      await _localUserDataClearer?.clearAll();
+      await _clearUnscopedRepositories();
+      await _localSessionStore?.clearLastUserId();
+      await _bestEffort(_authenticationRepository?.logout(), _signOutBudget);
+      _forget(Analytics.service?.setCurrentUser(null));
+      sessionBlockMessage = null;
+      notifyListeners();
+      return true;
+    } catch (error, stackTrace) {
+      debugPrint('[AYG] logout cleanup failed: $error');
+      debugPrintStack(stackTrace: stackTrace);
+      sessionBlockMessage = null;
+      notifyListeners();
+      return true;
+    }
+  }
+
+  bool _isDifferentUser(String? previousUserId, String? sessionUserId) {
+    if (previousUserId == null ||
+        previousUserId.isEmpty ||
+        sessionUserId == null ||
+        sessionUserId.isEmpty) {
+      return false;
+    }
+    return previousUserId.toLowerCase() != sessionUserId.toLowerCase();
+  }
+
+  /// 前のアカウントの未送信は送らず消す。今の人の同期は止めない。
+  Future<void> _discardPreviousUserData() async {
+    final pendingCount = await _pendingRecords.count();
+    _usage('local_data_cleared', {
+      'reason': 'user_switch',
+      'pending_records_count': pendingCount,
+    });
+    await _pendingRecords.clear();
+    await _localUserDataClearer?.clearAll();
+    await _clearUnscopedRepositories();
+    _clearServerPlus();
+    await setLockScreenMealPaid(false);
+    _clearInMemoryState();
+  }
+
+  Future<void> _clearUnscopedRepositories() async {
+    await _foodRepository?.clearAll();
+    await _exerciseRepository?.clearAll();
+    await _alcoholRepository?.clearAll();
+    await _weightRepository?.clearAll();
+    await _userRepository?.clearAll();
+    await _settingsRepository?.clearAll();
+  }
+
   /// 消す前に未送信を送る。一部でも失敗したら false。手元は残す。
   Future<bool> _pushBeforeWipe(
     DataSyncRepository dataSyncRepository,
     String userId,
   ) async {
+    final epoch = _syncEpoch;
+    bool mayWrite() => _pushStillOwned(epoch, userId);
     try {
-      await dataSyncRepository.pushLocalToRemote(userId);
-      return true;
+      await dataSyncRepository.pushLocalToRemote(userId, mayWrite: mayWrite);
+      return mayWrite();
     } on PartialPushException catch (error, stackTrace) {
+      if (!mayWrite()) {
+        return false;
+      }
       debugPrint('[AYG] push before wipe incomplete: $error');
       debugPrintStack(stackTrace: stackTrace);
       for (final failure in error.failures) {
@@ -639,6 +970,10 @@ class AppController extends ChangeNotifier {
   }
 
   void _resetSyncState() {
+    _termsAgreementRequired = false;
+    _termsCheckPending = false;
+    _termsSatisfiedUserId = null;
+    _termsCheck += 1;
     _hasInitialSyncCompleted = false;
     _lastSyncFailed = false;
     _hasUnsentRecords = false;
@@ -649,13 +984,20 @@ class AppController extends ChangeNotifier {
   /// 取得で手元の未送信行を消さないよう、先に送る。失敗した表は取得しない。
   Future<Set<String>> _pushUnsentBeforePull(
     DataSyncRepository dataSyncRepository,
-    String userId,
-  ) async {
+    String userId, {
+    bool Function()? mayWrite,
+  }) async {
     try {
-      await dataSyncRepository.pushLocalToRemote(userId);
+      await dataSyncRepository.pushLocalToRemote(userId, mayWrite: mayWrite);
+      if (mayWrite != null && !mayWrite()) {
+        return const {};
+      }
       _hasUnsentRecords = await _pendingRecords.count() > 0;
       return const {};
     } on PartialPushException catch (error, stackTrace) {
+      if (mayWrite != null && !mayWrite()) {
+        return const {};
+      }
       _hasUnsentRecords = true;
       debugPrint('[AYG] push before pull incomplete: $error');
       debugPrintStack(stackTrace: stackTrace);
@@ -780,6 +1122,9 @@ class AppController extends ChangeNotifier {
     healthPrefill = HealthProfileData.empty;
     healthSnapshot = HealthSnapshot.empty;
     appSettings = const AppSettings();
+    _onboardingOpenedAt = null;
+    _onboardingEventsSent = false;
+    _onboardingGuideOffered = false;
     summary = null;
     foodEntries.clear();
     exerciseEntries.clear();
@@ -831,20 +1176,26 @@ class AppController extends ChangeNotifier {
     final opened = _onboardingOpenedAt ??= DateTime.now();
     final durationMs = DateTime.now().difference(opened).inMilliseconds;
     final elapsed = durationMs < 0 ? 0 : durationMs;
-    CatalogActions.onboardingStepComplete(
-      step: 'goal',
-      durationMs: elapsed,
-      skipped: false,
-    );
-    _usage('onboarding_complete', {
-      'goal_type': goal?.type.name ?? 'maintain',
-      'health_enabled': useHealthIntegration,
-      'duration_ms': elapsed,
-    });
+    if (!_onboardingEventsSent) {
+      _onboardingEventsSent = true;
+      CatalogActions.onboardingStepComplete(
+        step: 'goal',
+        durationMs: elapsed,
+        skipped: false,
+      );
+      _usage('onboarding_complete', {
+        'goal_type': goal?.type.name ?? 'maintain',
+        'health_enabled': useHealthIntegration,
+        'duration_ms': elapsed,
+      });
+    }
     appSettings = appSettings.copyWith(onboardingComplete: true);
     await _settingsRepository?.saveAppSettings(appSettings);
     await _persistToRemoteNow();
-    offerFirstMealGuide();
+    if (!_onboardingGuideOffered) {
+      _onboardingGuideOffered = true;
+      offerFirstMealGuide();
+    }
     notifyListeners();
   }
 
@@ -987,7 +1338,12 @@ class AppController extends ChangeNotifier {
     refreshDailySummary();
   }
 
-  Future<void> deleteWeightEntry(String entryId) async {
+  /// 送信中の同期が終わってから消す。送信中に消すと、その送信が消した行を
+  /// サーバへ書き戻し、次の再インストールで記録が復活する。
+  Future<void> deleteWeightEntry(String entryId) =>
+      _serialRemoteWrite(() => _deleteWeightEntryNow(entryId));
+
+  Future<void> _deleteWeightEntryNow(String entryId) async {
     _usage('weight_entry_updated', {
       'weight_entry_id': entryId,
       'action': 'delete',
@@ -1219,10 +1575,11 @@ class AppController extends ChangeNotifier {
       'enabled': granted,
       'context': 'settings',
     });
-    final profileData = granted
-        ? await healthRepository.fetchProfileData()
-        : HealthProfileData.empty;
+    if (!granted) {
+      return false;
+    }
 
+    final profileData = await healthRepository.fetchProfileData();
     final current = nutritionSettings;
     await saveNutritionSettingsSettings(
       (current ?? const NutritionSettings(useHealthIntegration: true)).copyWith(
@@ -1230,7 +1587,7 @@ class AppController extends ChangeNotifier {
       ),
     );
     await applyHealthProfileData(profileData);
-    return granted;
+    return true;
   }
 
   Future<void> disableHealthIntegration({ActivityLevel? activityLevel}) async {
@@ -1369,6 +1726,7 @@ class AppController extends ChangeNotifier {
     }
 
     final day = referenceDate ?? DateTime.now();
+    _summaryDay = day;
     summary = _nutritionEngine.calculateDailySummary(
       profile: currentProfile,
       goal: currentGoal,
@@ -1384,6 +1742,102 @@ class AppController extends ChangeNotifier {
     _persistAutoTargetAnchor(day);
     notifyListeners();
     unawaited(publishLockScreenMealSnapshot());
+  }
+
+  /// 目標画面の「自動」の数字。保存後に今日の画面が出す目標と同じ計算をする。
+  ///
+  /// [settings] は保存する予定の設定（自動）。保存時と同じく、手入力から自動に
+  /// 戻すときは前回の自動目標を消し、前日以前の自動目標は今日の基準に置き換える。
+  /// 計算できないとき（プロフィールなし・18歳未満・性別その他など）は null。
+  DailySummary? previewAutomaticTargets({
+    required Goal goal,
+    required NutritionSettings settings,
+  }) {
+    final result = _previewAutomaticSummary(goal: goal, settings: settings);
+    if (result == null || result.targetKcal <= 0) {
+      return null;
+    }
+    return result;
+  }
+
+  /// 自動の目標が出せないときの理由。出せるときは null。
+  ///
+  /// 入っていない項目（生年月日・性別・身長・体重、画面側の目標体重・目標日）を先に挙げ、
+  /// 全部そろっていて計算できないとき（性別が「その他」、18歳未満など）は計算側の理由を返す。
+  String? automaticTargetsUnavailableReason({
+    required Goal? goal,
+    required NutritionSettings settings,
+    List<String> missingGoalItems = const [],
+  }) {
+    final missing = <String>[];
+    final currentProfile = profile;
+    if (currentProfile == null) {
+      missing.addAll(const ['生年月日', '性別', '身長', '体重']);
+    } else {
+      if (currentProfile.heightCm <= 0) {
+        missing.add('身長');
+      }
+      final weight = currentWeightSelection.kg > 0
+          ? currentWeightSelection.kg
+          : currentProfile.weightKg;
+      if (weight <= 0) {
+        missing.add('体重');
+      }
+    }
+    if (!settings.useHealthIntegration && settings.activityLevel == null) {
+      missing.add('活動量');
+    }
+    missing.addAll(missingGoalItems);
+    if (missing.isNotEmpty) {
+      return '自動計算に必要な項目が入っていません：${missing.join('・')}';
+    }
+    if (goal == null) {
+      return null;
+    }
+    final result = _previewAutomaticSummary(goal: goal, settings: settings);
+    if (result == null || result.targetKcal > 0) {
+      return null;
+    }
+    return result.energyBreakdown?.unavailableReason ??
+        '自動で計算できませんでした。下の欄に自分で入力できます。';
+  }
+
+  DailySummary? _previewAutomaticSummary({
+    required Goal goal,
+    required NutritionSettings settings,
+  }) {
+    final currentProfile = profile;
+    if (currentProfile == null) {
+      return null;
+    }
+    final now = DateTime.now();
+    var next = _settingsPreservingAutoSwitch(
+      settings.copyWith(calorieTargetMode: CalorieTargetMode.automatic),
+    );
+    final storedOn = next.autoFoodTargetOn;
+    final storedKcal = next.autoFoodTargetKcal;
+    if (this.goal != null &&
+        storedOn != null &&
+        storedKcal != null &&
+        localDayStart(storedOn).isBefore(localDayStart(now))) {
+      // 保存時は先に今の目標で今日の基準が入り、前回の目標が「前日分」になる。
+      next = next.copyWith(
+        autoFoodTargetOn: localDayStart(now),
+        autoFoodTargetPriorKcal: storedKcal,
+      );
+    }
+    final result = _nutritionEngine.calculateDailySummary(
+      profile: currentProfile,
+      goal: goal,
+      settings: next,
+      healthSnapshot: healthSnapshot,
+      goalPace: goal.goalPace,
+      foodEntries: const [],
+      exerciseEntries: List.unmodifiable(exerciseEntries),
+      referenceDate: now,
+      weightSamples: calculationWeightSamples(),
+    );
+    return result;
   }
 
   void _persistAutoTargetAnchor(DateTime referenceDate) {
@@ -1501,13 +1955,10 @@ class AppController extends ChangeNotifier {
 
   static const foodMemoMaxLength = 200;
 
-  /// 空と、カロナビ+が無いときのメモは保存しない。
+  /// 空のメモは保存しない。無料でもカロナビ+でも同じ。
   String? storedFoodMemo(String? memo) {
     final trimmed = memo?.trim();
     if (trimmed == null || trimmed.isEmpty) {
-      return null;
-    }
-    if (!_subscriptionRepository.isPlusActive) {
       return null;
     }
     if (trimmed.length <= foodMemoMaxLength) {
@@ -1516,13 +1967,10 @@ class AppController extends ChangeNotifier {
     return trimmed.substring(0, foodMemoMaxLength);
   }
 
-  /// 空と、カロナビ+が無いときの運動メモは保存しない。
+  /// 空の運動メモは保存しない。無料でもカロナビ+でも同じ。
   String? storedExerciseNotes(String? notes) {
     final trimmed = notes?.trim();
     if (trimmed == null || trimmed.isEmpty) {
-      return null;
-    }
-    if (!_subscriptionRepository.isPlusActive) {
       return null;
     }
     return trimmed;
@@ -1578,9 +2026,6 @@ class AppController extends ChangeNotifier {
       'has_memo': memo != null && memo.isNotEmpty,
       'memo_length': memo?.length ?? 0,
     });
-    if (!_subscriptionRepository.isPlusActive) {
-      return false;
-    }
     final stored = storedFoodMemo(memo);
     await updateFood(entry.copyWith(memo: stored, clearMemo: stored == null));
     return true;
@@ -1672,8 +2117,19 @@ class AppController extends ChangeNotifier {
     String userId,
     FoodEntry entry,
   ) async {
+    final epoch = _syncEpoch;
+    bool mayWrite() => _pushStillOwned(epoch, userId);
     try {
-      await dataSyncRepository.pushFoodEntry(userId: userId, entry: entry);
+      await _serialRemoteWrite(
+        () => dataSyncRepository.pushFoodEntry(
+          userId: userId,
+          entry: entry,
+          mayWrite: mayWrite,
+        ),
+      );
+      if (!mayWrite()) {
+        _resumeUnsent(userId);
+      }
     } catch (error, stackTrace) {
       _hasUnsentRecords = true;
       debugPrint('[AYG] food entry push failed: $error');
@@ -1885,7 +2341,12 @@ class AppController extends ChangeNotifier {
     );
   }
 
-  Future<void> deleteFood(String id) async {
+  /// 送信中の同期が終わってから消す。送信中に消すと、その送信が消した行を
+  /// サーバへ書き戻し、次の再インストールで記録が復活する。
+  Future<void> deleteFood(String id) =>
+      _serialRemoteWrite(() => _deleteFoodNow(id));
+
+  Future<void> _deleteFoodNow(String id) async {
     _usage('food_entry_deleted', {'food_entry_id': id, 'undo_offered': true});
     final userId = _authenticationRepository?.currentUser?.id;
     final dataSyncRepository = _dataSyncRepository;
@@ -1999,7 +2460,12 @@ class AppController extends ChangeNotifier {
     refreshDailySummary();
   }
 
-  Future<void> deleteExercise(String id) async {
+  /// 送信中の同期が終わってから消す。送信中に消すと、その送信が消した行を
+  /// サーバへ書き戻し、次の再インストールで記録が復活する。
+  Future<void> deleteExercise(String id) =>
+      _serialRemoteWrite(() => _deleteExerciseNow(id));
+
+  Future<void> _deleteExerciseNow(String id) async {
     _usage('exercise_entry_deleted', {
       'exercise_entry_id': id,
       'undo_offered': true,
@@ -2093,7 +2559,12 @@ class AppController extends ChangeNotifier {
     refreshDailySummary();
   }
 
-  Future<void> deleteAlcohol(String id) async {
+  /// 送信中の同期が終わってから消す。送信中に消すと、その送信が消した行を
+  /// サーバへ書き戻し、次の再インストールで記録が復活する。
+  Future<void> deleteAlcohol(String id) =>
+      _serialRemoteWrite(() => _deleteAlcoholNow(id));
+
+  Future<void> _deleteAlcoholNow(String id) async {
     _usage('alcohol_entry_changed', {
       'alcohol_entry_id': id,
       'action': 'delete',
@@ -2764,7 +3235,7 @@ class AppController extends ChangeNotifier {
     } catch (error) {
       return PublicFoodRatingResult(
         success: false,
-        errorMessage: error.toString(),
+        errorMessage: userErrorMessage(error, action: '評価'),
       );
     } finally {
       _ratingOperationsInProgress.remove(key);
@@ -2803,7 +3274,7 @@ class AppController extends ChangeNotifier {
     } catch (error) {
       return PublicFoodRatingResult(
         success: false,
-        errorMessage: error.toString(),
+        errorMessage: userErrorMessage(error, action: '評価'),
       );
     } finally {
       _ratingOperationsInProgress.remove(key);
@@ -2866,7 +3337,7 @@ class AppController extends ChangeNotifier {
     } catch (error) {
       return PublicFoodReportResult(
         success: false,
-        errorMessage: error.toString(),
+        errorMessage: userErrorMessage(error, action: '通報'),
       );
     }
   }
@@ -3309,6 +3780,40 @@ class AppController extends ChangeNotifier {
     return MealTemplateWithItems(template: template, items: items);
   }
 
+  /// ウィジェットの枠に流し込む食事テンプレートの一覧。検索の計測は残さない。
+  Future<List<MealTemplate>> mealTemplatesForWidget() async {
+    final repository = _mealTemplateRepository;
+    final owner = currentOwnerUserId.trim();
+    if (repository == null || owner.isEmpty) {
+      return const [];
+    }
+    final all = await repository.getAll(owner);
+    final active = [
+      for (final template in all)
+        if (template.status == TemplateStatus.active &&
+            template.deletedAt == null)
+          template,
+    ]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    return active;
+  }
+
+  /// ウィジェットの枠に流し込む運動テンプレートの一覧。検索の計測は残さない。
+  Future<List<WorkoutTemplate>> workoutTemplatesForWidget() async {
+    final repository = _workoutTemplateRepository;
+    final owner = currentOwnerUserId.trim();
+    if (repository == null || owner.isEmpty) {
+      return const [];
+    }
+    final all = await repository.getAll(owner);
+    final active = [
+      for (final template in all)
+        if (template.status == WorkoutTemplateStatus.active &&
+            template.deletedAt == null)
+          template,
+    ]..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+    return active;
+  }
+
   /// 無料は4件まで。カロナビ+は件数の上限なし。編集と復元は止めない。
   Future<bool> canCreateWorkoutTemplate() async {
     final repository = _workoutTemplateRepository;
@@ -3531,18 +4036,22 @@ class AppController extends ChangeNotifier {
 
   /// ウィジェットと Siri を開いてよいか。
   ///
-  /// 開発ビルドのプレビューを含むカロナビ+なら、App Group の有料フラグを
-  /// true にしてから通す。リリースで未加入のときは、そのフラグだけを見る。
+  /// サーバがこのアカウントの購入を確認したときだけ通す。
+  /// 同じ購入が別のアカウントに付いているときは、端末が有料でも通さない。
+  /// 購入の送信が無いテストだけ、端末の有料表示のままにする。
   Future<bool> ensurePaidShortcutsReady() async {
-    if (_subscriptionRepository.isPlusActive) {
-      await setLockScreenMealPaid(true);
-      return true;
+    if (_shortcutsUseServer) {
+      await syncPlusEntitlementToServer();
     }
-    return isMealWidgetPaid();
+    final paid = _widgetPaid;
+    await setLockScreenMealPaid(paid);
+    return paid;
   }
 
   /// ストアの加入をフラグへ写す。設定画面からは呼ばない。
   ///
+  /// 起動と復帰は `app.dart` の `_resumePaidFeatures` からここへ来る。
+  /// サーバへ送るアカウントは、そのとき署名を確かめ、返金ならすぐ閉じる。
   /// Health の数値は送らない。書くのは有料かどうかだけ。
   Future<void> refreshPaidEntitlement() async {
     final before = _subscriptionRepository.isPlusActive;
@@ -3564,6 +4073,9 @@ class AppController extends ChangeNotifier {
       });
     }
     await _applyPaidEntitlement();
+    if (_shortcutsUseServer && isAuthenticated) {
+      await syncPlusEntitlementToServer();
+    }
   }
 
   void _listenForPaidEntitlement() {
@@ -3577,16 +4089,157 @@ class AppController extends ChangeNotifier {
         });
   }
 
-  Future<void> _syncPlusEntitlement() async {
+  Future<bool> _syncPlusForAiRetry() async {
+    await _recoverStoreSignedTransactions();
+    if (!_hasUnexpiredStorePlus()) {
+      return false;
+    }
+    final verification = await _syncPlusEntitlement();
+    // 別アカウントの購入と、署名が通らなかったときは聞き直さない。
+    // サーバが未加入と返したときも聞き直さない。
+    // 送る先が無いときと、加入の項目が無い古い応答は、1回だけ聞き直す。
+    if (verification.outcome == StoreVerifyOutcome.notSent) {
+      return true;
+    }
+    return verification.outcome == StoreVerifyOutcome.accepted &&
+        verification.plus != false;
+  }
+
+  /// 署名が無い有料は復元で JWS を取り、サーバの加入行へ送る。
+  Future<void> syncPlusEntitlementToServer() async {
+    await _recoverStoreSignedTransactions();
+    await _syncPlusEntitlement();
+  }
+
+  bool get _shortcutsUseServer =>
+      _usageRecordRepository?.syncsStoreEntitlements ?? false;
+
+  bool get _localPreviewPlus => _subscriptionRepository.previewsPaidLocally;
+
+  /// ウィジェットと Siri。
+  ///
+  /// サーバへ送るときは、そのアカウントの確定結果だけを見る。
+  /// 返金や期限切れは端末が有料でも閉じ、解約後でも期限内なら開いたままにする。
+  /// 送る先が無いテストだけ、端末の有料表示のままにする。
+  bool get _widgetPaid {
+    if (_localPreviewPlus) {
+      return true;
+    }
+    if (!_shortcutsUseServer) {
+      return _subscriptionRepository.isPlusActive;
+    }
+    final expiry = _serverPlusExpiresAt;
+    return !_serverPlusBlocked &&
+        _serverPlusForAccount &&
+        expiry != null &&
+        expiry.isAfter(DateTime.now());
+  }
+
+  Future<void> _recoverStoreSignedTransactions() async {
+    try {
+      await _subscriptionRepository.recoverMissingSignedTransactions();
+    } catch (_) {}
+  }
+
+  bool _hasUnexpiredStorePlus() {
+    final now = DateTime.now();
+    for (final record in _subscriptionRepository.confirmedEntitlements) {
+      final signed = record.signedTransaction?.trim() ?? '';
+      final expiry = record.expiresAt;
+      if (signed.isNotEmpty &&
+          expiry != null &&
+          expiry.isAfter(now) &&
+          SubscriptionCatalog.isPlusProduct(record.productId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<StoreEntitlementVerification> _syncPlusEntitlement() async {
     final usage = _usageRecordRepository;
     if (usage == null || !isAuthenticated) {
-      return;
+      return StoreEntitlementVerification.notSent;
     }
-    await usage.syncPlusEntitlements(
+    final userId = _authenticationRepository?.currentUser?.id;
+    if (userId == null || userId.isEmpty) {
+      return StoreEntitlementVerification.notSent;
+    }
+    // 応答が戻る前の世代とユーザー。遅れた accepted は、あとの拒否を取り消さない。
+    final epoch = _syncEpoch;
+    final verification = await usage.syncPlusEntitlements(
       confirmed: _subscriptionRepository.confirmedEntitlements,
       inactive: _subscriptionRepository.inactiveEntitlements,
       authoritative: _subscriptionRepository.entitlementAuthoritative,
     );
+    if (!_pushStillOwned(epoch, userId)) {
+      return verification;
+    }
+    await _rememberServerVerification(epoch, userId, verification);
+    if (!_pushStillOwned(epoch, userId)) {
+      return verification;
+    }
+    await _applyPaidEntitlement();
+    return verification;
+  }
+
+  /// 確定した加入だけを、このユーザーの保存へ残す。
+  ///
+  /// `rejected` と `notSent` は直前の確定を消さない。
+  /// サーバが未加入、または別アカウントの購入なら、その場で閉じる。
+  Future<void> _rememberServerVerification(
+    int epoch,
+    String userId,
+    StoreEntitlementVerification verification,
+  ) async {
+    final ServerPlusSnapshot snapshot;
+    if (verification.outcome == StoreVerifyOutcome.accepted) {
+      final plus = verification.plus;
+      if (plus == null) {
+        return;
+      }
+      snapshot = plus
+          ? ServerPlusSnapshot(
+              plus: true,
+              blocked: false,
+              expiresAt: verification.expiresAt,
+            )
+          : const ServerPlusSnapshot(plus: false, blocked: false);
+    } else if (verification.outcome == StoreVerifyOutcome.boundToOtherAccount) {
+      snapshot = const ServerPlusSnapshot(plus: false, blocked: true);
+    } else {
+      return;
+    }
+    if (!_pushStillOwned(epoch, userId)) {
+      return;
+    }
+    await _serverPlusStore.write(userId, snapshot);
+    if (!_pushStillOwned(epoch, userId)) {
+      return;
+    }
+    _serverPlusForAccount = snapshot.plus;
+    _serverPlusBlocked = snapshot.blocked;
+    _serverPlusExpiresAt = snapshot.expiresAt;
+    _serverPlusLoadedFor = userId;
+  }
+
+  Future<void> _loadServerPlusForCurrentUser() async {
+    final userId = _authenticationRepository?.currentUser?.id;
+    if (userId == null || userId.isEmpty) {
+      return;
+    }
+    if (_serverPlusLoadedFor != null &&
+        _serverPlusLoadedFor!.toLowerCase() == userId.toLowerCase()) {
+      return;
+    }
+    final snapshot = await _serverPlusStore.read(userId);
+    if (!_accountStill(userId)) {
+      return;
+    }
+    _serverPlusLoadedFor = userId;
+    _serverPlusForAccount = snapshot?.plus ?? false;
+    _serverPlusBlocked = snapshot?.blocked ?? false;
+    _serverPlusExpiresAt = snapshot?.expiresAt;
   }
 
   void recordFoodSearch({required String source, required String query}) {
@@ -3735,7 +4388,14 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _applyPaidEntitlement() async {
-    await setLockScreenMealPaid(_subscriptionRepository.isPlusActive);
+    await setLockScreenMealPaid(_widgetPaid);
+  }
+
+  void _clearServerPlus() {
+    _serverPlusForAccount = false;
+    _serverPlusBlocked = false;
+    _serverPlusExpiresAt = null;
+    _serverPlusLoadedFor = null;
   }
 
   /// 有料フラグの入口。設定画面のスイッチからは呼ばない。
@@ -3750,7 +4410,22 @@ class AppController extends ChangeNotifier {
     await publishLockScreenMealSnapshot();
   }
 
-  Future<void> syncLockScreenMeals() async {
+  Future<void>? _lockScreenImport;
+
+  /// 起動・復帰・ログインが重なっても、取り込みは1本ずつ。後の呼び出しは前の
+  /// 取り込みが終わってから、同じ送信待ちを id で見て足りない分だけ入れる。
+  Future<void> syncLockScreenMeals() {
+    final previous = _lockScreenImport ?? Future<void>.value();
+    final next = previous.then((_) => _syncLockScreenMealsOnce());
+    _lockScreenImport = next;
+    return next.whenComplete(() {
+      if (identical(_lockScreenImport, next)) {
+        _lockScreenImport = null;
+      }
+    });
+  }
+
+  Future<void> _syncLockScreenMealsOnce() async {
     final gateway = _lockScreenMealGateway;
     if (gateway == null) {
       return;
@@ -3818,15 +4493,7 @@ class AppController extends ChangeNotifier {
       }
     }
     final official = OfficialFoodsFlag.enabled && SupabaseConfig.isConfigured;
-    var accessToken = '';
-    if (official) {
-      try {
-        accessToken =
-            Supabase.instance.client.auth.currentSession?.accessToken ?? '';
-      } catch (_) {
-        accessToken = '';
-      }
-    }
+    final blockedCreators = official ? await siriBlockedFoodCreatorIds() : null;
     await gateway.publishCatalog(
       SiriVoiceCodec.encodeCatalog(
         ownerUserId: currentOwnerUserId,
@@ -3834,12 +4501,37 @@ class AppController extends ChangeNotifier {
         officialFoodsEnabled: official,
         supabaseUrl: SupabaseConfig.url,
         supabaseAnonKey: SupabaseConfig.anonKey,
-        supabaseAccessToken: accessToken,
+        blockedFoodCreatorIds: blockedCreators,
         foods: foods,
         mealTemplates: await _siriMealTemplates(),
         workoutTemplates: await _siriWorkoutTemplates(),
       ),
     );
+  }
+
+  /// Siri が公開食品から外す作成者（自分がブロックした人）。
+  ///
+  /// 読めなかったとき・ログインしていないときは null。そのとき Siri は公開食品を使わない
+  /// （ブロックした人の食品を出さない）。ブロックの仕組みが無いときは空。
+  @visibleForTesting
+  Future<List<String>?> siriBlockedFoodCreatorIds() async {
+    final repository = _blockedCreatorRepository;
+    final owner = currentOwnerUserId.trim();
+    if (repository == null) {
+      return const [];
+    }
+    if (!isAuthenticated || owner.isEmpty) {
+      return null;
+    }
+    try {
+      return await repository.getBlockedUserIds(owner);
+    } catch (error, stackTrace) {
+      if (kDebugMode) {
+        debugPrint('[AYG] siri blocked creators failed: $error');
+        debugPrintStack(stackTrace: stackTrace);
+      }
+      return null;
+    }
   }
 
   Future<List<SiriMealTemplate>> _siriMealTemplates() async {
@@ -3936,6 +4628,7 @@ class AppController extends ChangeNotifier {
             SiriWorkoutTemplateExercise(
               activityId: activityId,
               minutes: item.durationMin.toDouble(),
+              intensityId: item.intensity,
             ),
           );
         }
@@ -4020,11 +4713,15 @@ class AppController extends ChangeNotifier {
     );
   }
 
+  /// [summary] を計算した日。ウィジェットの数字にその日付を付ける。
+  DateTime? _summaryDay;
+
   MealWidgetFigures _mealWidgetFigures() {
     final current = summary;
     if (current == null) {
       return const MealWidgetFigures();
     }
+    final summaryDay = _summaryDay;
     final remaining = current.remainingKcal;
     return MealWidgetFigures(
       remainingKcal: remaining < 0 ? 0 : remaining.round(),
@@ -4034,6 +4731,7 @@ class AppController extends ChangeNotifier {
       overageKcal: current.isCalorieOverage
           ? current.calorieOverageKcal.round()
           : null,
+      day: summaryDay == null ? null : mealWidgetDayKey(summaryDay),
     );
   }
 
@@ -4313,7 +5011,7 @@ class AppController extends ChangeNotifier {
     } catch (error) {
       return MealTemplateApplyResult(
         success: false,
-        errorMessage: error.toString(),
+        errorMessage: userErrorMessage(error, action: 'テンプレートの適用'),
       );
     }
   }
@@ -4392,7 +5090,7 @@ class AppController extends ChangeNotifier {
     } catch (error) {
       return SaveFoodEntryResult(
         foodEntrySaved: false,
-        savedFoodErrorMessage: error.toString(),
+        savedFoodErrorMessage: userErrorMessage(error, action: '保存'),
       );
     }
 
@@ -4436,8 +5134,12 @@ class AppController extends ChangeNotifier {
         error.logDebug();
         errorCode = error.errorCode;
         message = error.userMessage;
+      } else if (error is PublishSavedFoodException &&
+          error.kind == PublishFailureKind.bannedText) {
+        errorCode = SavedFoodErrorCode.bannedText;
+        message = PublishErrorMessages.messageFor(error);
       } else {
-        message = error.toString();
+        message = userErrorMessage(error, action: 'マイ食品の保存');
         if (kDebugMode) {
           debugPrint(
             '[AYG SavedFood] saveFoodEntryWithOptionalSavedFood: $error',
@@ -4564,10 +5266,22 @@ class AppController extends ChangeNotifier {
       throw StateError('Cannot persist without authenticated remote sync.');
     }
 
+    final epoch = _syncEpoch;
+    bool mayWrite() => _pushStillOwned(epoch, userId);
     try {
-      await dataSyncRepository.pushLocalToRemote(userId);
+      await _serialRemoteWrite(
+        () => dataSyncRepository.pushLocalToRemote(userId, mayWrite: mayWrite),
+      );
+      if (!mayWrite()) {
+        _resumeUnsent(userId);
+        return;
+      }
       _hasUnsentRecords = false;
     } on PartialPushException catch (error, stackTrace) {
+      if (!mayWrite()) {
+        _resumeUnsent(userId);
+        return;
+      }
       _hasUnsentRecords = true;
       debugPrint('[AYG] persist incomplete: $error');
       debugPrintStack(stackTrace: stackTrace);
@@ -4624,6 +5338,39 @@ class AppController extends ChangeNotifier {
   bool _remoteSyncInFlight = false;
   bool _remoteSyncQueued = false;
 
+  /// 端末からサーバへの書き込み（送信と削除）を1本ずつ順に流す。
+  ///
+  /// 送信は端末の全件を読んでから送るので、その途中で削除が割り込むと、
+  /// 読んだ時点の行（消した記録）が削除のあとにサーバへ書き戻される。
+  /// 削除は送信の後ろに並べ、削除の途中で次の送信が端末を読まないようにする。
+  Future<void> _remoteWriteTail = Future<void>.value();
+  int _remoteWritesPending = 0;
+
+  Future<T> _serialRemoteWrite<T>(Future<T> Function() action) {
+    final previous = _remoteWriteTail;
+    final idle = _remoteWritesPending == 0;
+    _remoteWritesPending++;
+    final done = Completer<void>();
+    _remoteWriteTail = done.future;
+    void finish() {
+      _remoteWritesPending--;
+      done.complete();
+    }
+
+    // 何も流れていなければ、その場で始める（待ち時間を足さない）。
+    final run = idle ? Future<T>.sync(action) : previous.then((_) => action());
+    return run.then(
+      (value) {
+        finish();
+        return value;
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        finish();
+        return Future<T>.error(error, stackTrace);
+      },
+    );
+  }
+
   void _scheduleRemoteSync() {
     if (!_hasInitialSyncCompleted || _lastSyncFailed) {
       return;
@@ -4647,26 +5394,54 @@ class AppController extends ChangeNotifier {
     DataSyncRepository dataSyncRepository,
     String userId,
   ) async {
+    var resumeSameAccount = false;
     try {
       do {
         _remoteSyncQueued = false;
+        final epoch = _syncEpoch;
+        bool mayWrite() => _pushStillOwned(epoch, userId);
+        if (!mayWrite()) {
+          resumeSameAccount = _accountStill(userId);
+          break;
+        }
         try {
-          await dataSyncRepository.pushLocalToRemote(userId);
+          await _serialRemoteWrite(
+            () => dataSyncRepository.pushLocalToRemote(
+              userId,
+              mayWrite: mayWrite,
+            ),
+          );
+          if (!mayWrite()) {
+            _hasUnsentRecords = true;
+            resumeSameAccount = _accountStill(userId);
+            break;
+          }
           _hasUnsentRecords = false;
         } on PartialPushException catch (error, stackTrace) {
+          if (!mayWrite()) {
+            _hasUnsentRecords = true;
+            resumeSameAccount = _accountStill(userId);
+            break;
+          }
           _hasUnsentRecords = true;
           debugPrint('[AYG] remote sync incomplete: $error');
           debugPrintStack(stackTrace: stackTrace);
         }
       } while (_remoteSyncQueued &&
           _hasInitialSyncCompleted &&
-          !_lastSyncFailed);
+          !_lastSyncFailed &&
+          _accountStill(userId));
     } catch (error, stackTrace) {
-      _hasUnsentRecords = true;
+      if (_accountStill(userId)) {
+        _hasUnsentRecords = true;
+      }
       debugPrint('[AYG] remote sync failed: $error');
       debugPrintStack(stackTrace: stackTrace);
     } finally {
       _remoteSyncInFlight = false;
+      if (resumeSameAccount) {
+        _resumeUnsent(userId);
+      }
       notifyListeners();
     }
   }

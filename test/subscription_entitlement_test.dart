@@ -26,6 +26,94 @@ void main() {
     expect(state.latestExpiry, now.add(const Duration(days: 30)));
   });
 
+  test('the current transaction is sent without an older revoked one', () {
+    final later = now.add(const Duration(days: 40));
+    final earlier = now.add(const Duration(days: 10));
+    final selection = selectEntitlementTransactions([
+      SubscriptionEntitlementRecord(
+        productId: SubscriptionCatalog.monthlyProductId,
+        expiresAt: later,
+        signedTransaction: 'later.payload.signature',
+      ),
+      SubscriptionEntitlementRecord(
+        productId: SubscriptionCatalog.monthlyProductId,
+        expiresAt: earlier,
+        signedTransaction: 'earlier.payload.signature',
+      ),
+      SubscriptionEntitlementRecord(
+        productId: SubscriptionCatalog.monthlyProductId,
+        expiresAt: later.add(const Duration(days: 5)),
+        signedTransaction: 'revoked.payload.signature',
+        revoked: true,
+      ),
+    ]);
+    expect(selection.active.single.signedTransaction, 'later.payload.signature');
+    expect(selection.revocations, isEmpty);
+  });
+
+  test('a refund of the current transaction is sent when nothing replaced it', () {
+    final expiry = now.add(const Duration(days: 30));
+    final selection = selectEntitlementTransactions([
+      SubscriptionEntitlementRecord(
+        productId: SubscriptionCatalog.monthlyProductId,
+        expiresAt: expiry,
+        signedTransaction: 'revoked.payload.signature',
+        revoked: true,
+      ),
+      SubscriptionEntitlementRecord(
+        productId: SubscriptionCatalog.monthlyProductId,
+        expiresAt: now.add(const Duration(days: 5)),
+        signedTransaction: 'older-revoked.payload.signature',
+        revoked: true,
+      ),
+    ]);
+    expect(selection.active, isEmpty);
+    expect(
+      selection.revocations.single.signedTransaction,
+      'revoked.payload.signature',
+    );
+  });
+
+  test('an upgraded transaction is not sent while a current grant exists', () {
+    final current = now.add(const Duration(days: 3));
+    final selection = selectEntitlementTransactions([
+      SubscriptionEntitlementRecord(
+        productId: SubscriptionCatalog.monthlyProductId,
+        expiresAt: current,
+        signedTransaction: 'current.payload.signature',
+      ),
+      SubscriptionEntitlementRecord(
+        productId: SubscriptionCatalog.monthlyProductId,
+        expiresAt: now.add(const Duration(days: 40)),
+        signedTransaction: 'upgraded.payload.signature',
+        upgraded: true,
+      ),
+    ]);
+    expect(selection.active.single.signedTransaction, 'current.payload.signature');
+    expect(selection.revocations, isEmpty);
+  });
+
+  test('an upgraded product is sent when that product has no current grant', () {
+    final selection = selectEntitlementTransactions([
+      SubscriptionEntitlementRecord(
+        productId: SubscriptionCatalog.monthlyProductId,
+        expiresAt: now.add(const Duration(days: 20)),
+        signedTransaction: 'upgraded.payload.signature',
+        upgraded: true,
+      ),
+      SubscriptionEntitlementRecord(
+        productId: SubscriptionCatalog.yearlyProductId,
+        expiresAt: now.add(const Duration(days: 300)),
+        signedTransaction: 'yearly.payload.signature',
+      ),
+    ]);
+    expect(selection.active.single.signedTransaction, 'yearly.payload.signature');
+    expect(
+      selection.revocations.single.signedTransaction,
+      'upgraded.payload.signature',
+    );
+  });
+
   test('a revocation date blocks the transaction', () {
     expect(parseStoreRevocationDate(null), isNull);
     expect(parseStoreRevocationDate('not json'), isNull);
@@ -52,6 +140,10 @@ void main() {
       '{"revocationDate":"2026-01-01T00:00:00Z"}',
     );
     expect(iso, DateTime.utc(2026, 1, 1));
+    expect(parseStoreTransactionUpgraded(null), isFalse);
+    expect(parseStoreTransactionUpgraded('not json'), isFalse);
+    expect(parseStoreTransactionUpgraded('{"isUpgraded":false}'), isFalse);
+    expect(parseStoreTransactionUpgraded('{"isUpgraded":true}'), isTrue);
   });
 
   test('a missing expiry does not keep a product active', () {
@@ -91,6 +183,18 @@ void main() {
       latest,
     );
     expect(state.isActive(now), isTrue);
+  });
+
+  test('replaceAll does not keep an upgraded transaction as Plus', () {
+    final state = SubscriptionEntitlementState();
+    state.replaceAll([
+      SubscriptionEntitlementRecord(
+        productId: SubscriptionCatalog.monthlyProductId,
+        expiresAt: now.add(const Duration(days: 20)),
+        upgraded: true,
+      ),
+    ]);
+    expect(state.isActive(now), isFalse);
   });
 
   test('replaceAll drops products the store no longer returns', () {
@@ -149,10 +253,10 @@ void main() {
     const offer = SubscriptionProductOffer(
       productId: SubscriptionCatalog.monthlyProductId,
       period: PlusBillingPeriod.month,
-      localizedPrice: '¥580',
+      localizedPrice: '¥980',
     );
     expect(offer.canPurchase, isTrue);
-    expect(offer.buttonLabel, '月額 ¥580');
+    expect(offer.buttonLabel, '月額 ¥980');
     const empty = SubscriptionProductOffer(
       productId: SubscriptionCatalog.monthlyProductId,
       period: PlusBillingPeriod.month,

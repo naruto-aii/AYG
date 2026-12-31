@@ -8,7 +8,6 @@ import '../../repositories/plus_funnel_repository.dart';
 import '../../repositories/health_repository.dart';
 import '../../services/analytics/catalog_actions.dart';
 import '../../services/open_food_facts_service.dart';
-import 'analytics_settings_screen.dart';
 import '../../state/app_controller.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/app_icons.dart';
@@ -23,6 +22,7 @@ import 'how_to_use_screen.dart';
 import 'lock_screen_meal_screen.dart';
 import 'operator_contact_screen.dart';
 import 'siri_voice_setup_screen.dart';
+import 'ai_sending_switch.dart';
 import 'settings_account_screen.dart';
 import 'settings_food_master_screen.dart';
 import 'settings_health_activity_screen.dart';
@@ -91,9 +91,9 @@ class SettingsScreen extends StatelessWidget {
       );
       final openPlus = await showAppConfirmDialog(
         context: context,
-        title: 'こちらは有料の機能です',
+        title: AppStrings.plusGateTitle,
         message:
-            'ウィジェットは、残りカロリーに加え、アプリを開かずに食事と運動を登録します。枠は食事と運動を自由に組み合わせられます。カロナビ+です。',
+            'ホーム画面とロック画面のウィジェットから、アプリを開かずに食事と運動を登録します。枠は食事と運動を自由に組み合わせられます。カロナビ+です。',
         confirmLabel: 'カロナビ+を見る',
         cancelLabel: '閉じる',
       );
@@ -122,7 +122,7 @@ class SettingsScreen extends StatelessWidget {
       );
       final openPlus = await showAppConfirmDialog(
         context: context,
-        title: 'こちらは有料の機能です',
+        title: AppStrings.plusGateTitle,
         message:
             AppStrings.siriVoicePaidGuidance,
         confirmLabel: 'カロナビ+を見る',
@@ -141,16 +141,6 @@ class SettingsScreen extends StatelessWidget {
     _push(context, const SiriVoiceSetupScreen());
   }
 
-  Future<void> _clearTestPurchase(BuildContext context) async {
-    await controller.subscriptionRepository.clearTestPurchase();
-    if (!context.mounted) {
-      return;
-    }
-    ScaffoldMessenger.of(
-      context,
-    ).showSnackBar(const SnackBar(content: Text('無料に戻しました')));
-  }
-
   Future<void> _openCalonaviPlus(
     BuildContext context, {
     PlusFunnelFeature? feature,
@@ -165,6 +155,7 @@ class SettingsScreen extends StatelessWidget {
       repository: controller.subscriptionRepository,
       feature: feature,
       funnel: controller.plusFunnelRepository,
+      onPlusActive: controller.syncPlusEntitlementToServer,
     );
   }
 
@@ -199,18 +190,6 @@ class SettingsScreen extends StatelessWidget {
             subtitle: email ?? 'アカウント情報の確認・変更',
             showChevron: false,
           ),
-          if (controller.subscriptionRepository.testPurchaseToggleEnabled) ...[
-            const SizedBox(height: _rowGap),
-            SettingsRow(
-              key: const Key('test-purchase-revert'),
-              icon: AppIcons.information,
-              title: 'テスト用: 無料に戻す',
-              subtitle: controller.subscriptionRepository.isPlusActive
-                  ? '今はカロナビ+です。押すとすぐに無料になります'
-                  : '今は無料です。カロナビ+の購入ボタンで有料に戻します',
-              onTap: () => _clearTestPurchase(context),
-            ),
-          ],
           const SizedBox(height: _rowGap),
           SettingsRow(
             icon: AppIcons.information,
@@ -222,8 +201,8 @@ class SettingsScreen extends StatelessWidget {
           SettingsRow(
             key: const Key('settings-personal-coach'),
             icon: AppIcons.meal,
-            title: 'パーソナルコーチ (β)',
-            subtitle: '残りカロリーに合わせて食事を提案',
+            title: 'パーソナルコーチ',
+            subtitle: '食事と自炊の献立を提案',
             onTap: () => _openPersonalCoach(context),
           ),
           const SizedBox(height: _rowGap),
@@ -246,7 +225,7 @@ class SettingsScreen extends StatelessWidget {
             title: '活動・Health',
             subtitle: hideHealthSettings
                 ? AppStrings.webHealthUnavailable
-                : '運動・歩数・ヘルスケア連携の設定',
+                : '消費カロリーとワークアウトの設定',
             onTap: hideHealthSettings || health == null
                 ? null
                 : () => _push(
@@ -275,13 +254,13 @@ class SettingsScreen extends StatelessWidget {
             SettingsRow(
               icon: AppIcons.template,
               title: 'ウィジェット',
-              subtitle: 'アプリを開かず食事・運動を登録',
+              subtitle: 'ホーム画面とロック画面から登録',
               onTap: () => _openMealWidget(context),
             ),
             const SizedBox(height: _rowGap),
             SettingsRow(
               icon: AppIcons.information,
-              title: '音声登録 (β)',
+              title: '音声登録',
               subtitle: '声だけで食事・運動を登録',
               onTap: () => _openVoiceRegistration(context),
             ),
@@ -298,20 +277,14 @@ class SettingsScreen extends StatelessWidget {
           ),
           const SizedBox(height: _rowGap),
           SettingsRow(
-            key: const Key('settings-analytics'),
-            icon: AppIcons.information,
-            title: '利用状況の記録',
-            subtitle: '協力のオンとオフ。協力しなくても使えます',
-            onTap: () => _push(context, const AnalyticsSettingsScreen()),
-          ),
-          const SizedBox(height: _rowGap),
-          SettingsRow(
             key: const Key('settings-policies'),
             icon: AppIcons.document,
             title: '規約とポリシー',
             subtitle: '利用規約、プライバシー、特商法',
             onTap: () => _push(context, const SettingsPoliciesScreen()),
           ),
+          const SizedBox(height: _rowGap),
+          const AiSendingSwitch(),
           if (contactEmail.isNotEmpty) ...[
             const SizedBox(height: _rowGap),
             SettingsRow(

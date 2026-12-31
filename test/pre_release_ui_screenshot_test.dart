@@ -6,8 +6,7 @@ import 'package:ayg/models/goal.dart';
 import 'package:ayg/models/nutrition_settings.dart';
 import 'package:ayg/models/user_profile.dart';
 import 'package:ayg/repositories/authentication_repository.dart';
-import 'package:ayg/repositories/unavailable_subscription_repository.dart';
-import 'package:ayg/screens/consent/analytics_consent_screen.dart';
+import 'catalog_plus_repository.dart';
 import 'package:ayg/screens/settings/how_to_use_screen.dart';
 import 'package:ayg/screens/settings/settings_screen.dart';
 import 'package:ayg/screens/subscription/calonavi_plus_flow.dart';
@@ -45,7 +44,7 @@ void main() {
     await _capture(
       tester,
       CalonaviPlusEntryScreen(
-        repository: UnavailableSubscriptionRepository(),
+        repository: CatalogPlusRepository(),
       ),
       File('${directory.path}/paywall_legal_links.png'),
       find.text('特定商取引法に基づく表記'),
@@ -55,14 +54,9 @@ void main() {
     expect(find.text('プライバシーポリシー'), findsOneWidget);
     expect(find.textContaining('Apple ID'), findsOneWidget);
     expect(find.textContaining('24時間以上前'), findsOneWidget);
-    expect(find.text('音声登録 (β)'), findsOneWidget);
+    expect(find.text('写真で登録'), findsOneWidget);
+    expect(find.text('その他の機能を見る'), findsOneWidget);
 
-    await _capture(
-      tester,
-      const AnalyticsConsentScreen(onDecide: _noop),
-      File('${directory.path}/analytics_consent.png'),
-      find.text('利用状況の記録に協力する'),
-    );
     expect(find.textContaining('社長確認'), findsNothing);
     expect(find.textContaining('文案'), findsNothing);
 
@@ -70,8 +64,8 @@ void main() {
       tester,
       const HowToUseScreen(),
       File('${directory.path}/how_to_widget_voice.png'),
-      find.text('ウィジェットと、音声登録 (β)'),
-      scrollTo: find.text('ウィジェットと、音声登録 (β)'),
+      find.text('ウィジェットと、音声登録'),
+      scrollTo: find.text('ウィジェットと、音声登録'),
     );
     expect(find.textContaining('カロナビ+の機能です'), findsNothing);
 
@@ -114,15 +108,14 @@ void main() {
       ),
       File('${directory.path}/settings.png'),
       find.text('設定'),
-      scrollTo: find.text('音声登録 (β)'),
+      scrollTo: find.text('音声登録'),
     );
-    expect(find.text('パーソナルコーチ (β)'), findsOneWidget);
-    expect(find.text('音声登録 (β)'), findsOneWidget);
+    expect(find.text('パーソナルコーチ'), findsOneWidget);
+    expect(find.text('音声登録'), findsOneWidget);
     await authRepository.dispose();
   });
 }
 
-Future<void> _noop(bool cooperate) async {}
 
 Future<void> _capture(
   WidgetTester tester,

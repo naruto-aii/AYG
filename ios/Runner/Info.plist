@@ -5,7 +5,11 @@
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<string>ja</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>ja</string>
+	</array>
 	<key>CFBundleDisplayName</key>
 	<string>カロナビ</string>
 	<key>CFBundleExecutable</key>
@@ -63,15 +67,13 @@
 		</dict>
 	</dict>
   <key>NSSiriUsageDescription</key>
-  <string>食事と運動を、復唱してから登録するためにSiriを使います。</string>
+  <string>話した食事と運動を復唱して確認し、カロナビの記録に登録するためにSiriを使います。</string>
   <key>NSCameraUsageDescription</key>
-  <string>商品バーコードを読み取り、食事登録を簡単にするためにカメラを使用します。</string>
-  <key>NSPhotoLibraryAddUsageDescription</key>
-  <string>共有した記録の画像を、写真に保存するときに使います。写真は読み取りません。</string>
+  <string>食事の写真を撮ってカロリーとPFCを推定し、市販食品のバーコード番号を読み取るためにカメラを使います。撮った食事の写真はカロナビに保存しません。</string>
   <key>NSHealthShareUsageDescription</key>
-  <string>生年月日、性別、身長、体重、アクティブエネルギー、ワークアウトを読み取り、1日の食事目標を計算するために使います。</string>
+  <string>ヘルスケアから生年月日、性別、身長、体重、アクティブエネルギー、ワークアウトを読み、1日の食事目標と消費カロリーの計算に使います。</string>
   <key>NSHealthUpdateUsageDescription</key>
-  <string>このアプリはヘルスケアへ書き込みません。読み取りは食事目標の計算にだけ使います。</string>
+  <string>カロナビはヘルスケアへデータを書き込みません。読み取りに使うヘルスケア連携ライブラリが更新の許可説明を必要とするため、この説明を表示しています。アプリが行うのは、生年月日、性別、身長、体重、アクティブエネルギー、ワークアウトの読み取りだけです。</string>
   <key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>
@@ -91,5 +93,7 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>UIRequiresFullScreen</key>
+	<false/>
 </dict>
 </plist>

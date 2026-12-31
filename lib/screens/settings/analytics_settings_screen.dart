@@ -1,12 +1,11 @@
 import 'package:flutter/material.dart';
 
 import '../../services/analytics/analytics.dart';
-import '../../services/analytics/analytics_service.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/app_spacing.dart';
 import '../../theme/app_typography.dart';
 
-/// 設定の「利用状況の記録」。切ると送信待ちを消す。
+/// 設定の「規約とポリシー」→「利用状況の記録」。切ると送信待ちを消す。
 class AnalyticsSettingsScreen extends StatefulWidget {
   const AnalyticsSettingsScreen({super.key});
 
@@ -29,14 +28,14 @@ class _AnalyticsSettingsScreenState extends State<AnalyticsSettingsScreen> {
         padding: const EdgeInsets.all(AppSpacing.lg),
         children: [
           Text(
-            '協力しなくても、すべての機能を使えます。やめると、この端末の送信待ちを消して、以後は送りません。',
+            'アプリの利用状況などのデータは、サービス改善のための分析に使う場合があります（プライバシーポリシー 3-2）。オフにすると、この端末の送信待ちを消して、以後は送りません。',
             style: AppTypography.bodyM,
           ),
           const SizedBox(height: AppSpacing.md),
           SwitchListTile(
             key: const Key('analytics-consent-switch'),
             contentPadding: EdgeInsets.zero,
-            title: const Text('利用状況の記録に協力する'),
+            title: const Text('利用状況を記録する'),
             value: granted,
             onChanged: service == null || _busy
                 ? null
@@ -95,7 +94,7 @@ class ExternalTransmissionScreen extends StatelessWidget {
           _SendRow(
             what: '操作の記録、端末の機種と版、ランダムな番号',
             who: 'Supabase, Inc.（データの保管を委託。保存先はシンガポール）',
-            why: '使いにくい所を見つけて直すため、有料機能の設計のため',
+            why: '使いにくい所を見つけて直すため、カロナビ+の設計のため',
           ),
           _SendRow(
             what: '広告から入れたかを確かめるための一時的な札',
@@ -109,6 +108,18 @@ class ExternalTransmissionScreen extends StatelessWidget {
           ),
           _SendRow(what: '購入の情報', who: 'Apple Inc.', why: '購入の手続きのため'),
           _SendRow(what: 'バーコードの番号', who: 'Open Food Facts', why: '商品を探すため'),
+          _SendRow(
+            what: '食事の写真と、入力した料理名、量、補足',
+            who: 'Anthropic, PBC（米国）',
+            why:
+                'カロリーとPFCの推定のため。設定の「AIへの送信」がオフのときは送りません。写真そのものと、料理名や補足の原文は保存しません。推定に使った正規化した食品名と量は残します',
+          ),
+          _SendRow(
+            what: '外食・コンビニの店名と品名、および AIで探すの検索語',
+            who: 'Anthropic, PBC（米国）',
+            why:
+                'カロリーとPFCの推定のため。設定の「AIへの送信」がオフのときは送りません。食品データベースには保存しません。推定は同じ利用者が再利用するために残し、アカウントを削除すると消します',
+          ),
         ],
       ),
     );

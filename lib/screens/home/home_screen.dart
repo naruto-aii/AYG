@@ -19,6 +19,7 @@ import '../../state/app_controller.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/app_icons.dart';
 import '../../theme/app_typography.dart';
+import '../../utils/calorie_ring_progress.dart';
 import '../../utils/local_date.dart';
 import '../../utils/nutrition_format.dart';
 import '../../widgets/announcements/home_announcements_entry.dart';
@@ -139,7 +140,7 @@ class HomeScreen extends StatelessWidget {
                 ),
               ),
               Text(
-                '直近3日からの追加と、食事のメモはカロナビ+です。',
+                '直近3日からの追加はカロナビ+です。',
                 style: AppTypography.caption.copyWith(
                   color: AppColors.textMuted,
                 ),
@@ -168,7 +169,11 @@ class HomeScreen extends StatelessWidget {
                   ? summary.calorieOverageKcal
                   : summary.remainingKcal.clamp(0, double.infinity))
               .toStringAsFixed(0),
-      progress: target > 0 ? summary.intakeKcal / target : 0,
+      progress: calorieRingProgress(
+        intakeKcal: summary.intakeKcal,
+        remainingKcal: summary.remainingKcal,
+        targetKcal: target,
+      ),
       progressColor: summary.isCalorieOverage ? AppColors.orange500 : null,
     );
   }
@@ -396,7 +401,7 @@ class HomeScreen extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 24),
       child: DesignButton(
-        label: 'パーソナルコーチ (β)',
+        label: 'パーソナルコーチ',
         height: 52,
         style: DesignButtonStyle.secondary,
         showTrailingIcon: false,
@@ -569,15 +574,6 @@ class HomeScreen extends StatelessWidget {
   }
 
   Future<void> _editFoodMemo(BuildContext context, FoodEntry entry) async {
-    final allowed = await ensureCalonaviPlus(
-      context,
-      controller,
-      message: '食品のメモは、カロナビ+です。',
-      feature: PlusFunnelFeature.memo,
-    );
-    if (!allowed || !context.mounted) {
-      return;
-    }
     final memo = await askFoodMemo(context, initial: entry.memo);
     if (memo == null || !context.mounted) {
       return;
